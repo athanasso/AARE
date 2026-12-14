@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -178,7 +179,7 @@ private fun DuskRail(state: CarUiState, actions: CarActions, palette: HybridPale
         }
         Clock()
         Spacer(Modifier.height(10.dp))
-        DuskMic(state.listening, palette) { actions.assistant() }
+        DuskMic(state.listening, state.voiceButtonIsStop, palette) { actions.assistant() }
     }
 }
 
@@ -212,14 +213,23 @@ private fun DuskTab(kind: String, label: String, selected: Boolean, palette: Hyb
 }
 
 @Composable
-private fun DuskMic(listening: Boolean, palette: HybridPalette, onClick: () -> Unit) {
+private fun DuskMic(listening: Boolean, stopStyle: Boolean, palette: HybridPalette, onClick: () -> Unit) {
     val ring = Brush.linearGradient(listOf(palette.accent, palette.accent2))
+    val fill = when {
+        listening && stopStyle -> palette.bad
+        listening -> palette.accent
+        else -> palette.card2
+    }
     Box(
         Modifier.size(60.dp).clip(CircleShape).background(ring).padding(3.dp).clip(CircleShape)
-            .background(if (listening) palette.accent else palette.card2).clickable(onClick = onClick),
+            .background(fill).carFocusHighlight(CircleShape).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        HybridIcon("mic", if (listening) palette.onAccent else palette.text, 24.dp)
+        if (listening && stopStyle) {
+            Icon(Icons.Rounded.Stop, stringResource(R.string.assistant_stop), tint = palette.onAccent, modifier = Modifier.size(24.dp))
+        } else {
+            HybridIcon("mic", if (listening) palette.onAccent else palette.text, 24.dp)
+        }
     }
 }
 

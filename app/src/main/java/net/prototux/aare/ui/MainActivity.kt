@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import androidx.activity.result.IntentSenderRequest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -42,6 +43,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -66,19 +69,25 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -86,13 +95,18 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -135,14 +149,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import net.prototux.aare.DiagLog
+import net.prototux.aare.KnownHeadUnits
 import net.prototux.aare.R
 import net.prototux.aare.SessionAapLog
 import net.prototux.aare.Settings
 import net.prototux.aare.UpdateChecker
 import net.prototux.aare.audio.CaptureMethod
 import net.prototux.aare.audio.CaptureMethods
-import net.prototux.aare.car.DrivingMode
-import net.prototux.aare.car.PhoneLocationFeed
+import net.prototux.aare.audio.CaptureOrder
+import net.prototux.aare.audio.CaptureStatus
+import net.prototux.aare.car.QuirkChoice
+import net.prototux.aare.car.QuirkSettings
 import net.prototux.aare.cert.CertificateAutoUpdate
 import net.prototux.aare.cert.CertificateDownload
 import net.prototux.aare.cert.GearheadKeyExtractor
@@ -157,10 +174,14 @@ import net.prototux.aare.host.PhoneApp
 import net.prototux.aare.host.UnsupportedCarApp
 import net.prototux.aare.mirror.MirrorTouchService
 import androidx.core.graphics.drawable.toBitmap
-import net.prototux.aare.launch.AppLauncher
 import net.prototux.aare.car.CarData
 import net.prototux.aare.media.MediaHub
+import net.prototux.aare.permissions.Capability
+import net.prototux.aare.privileged.Privileged
+import net.prototux.aare.root.Root
 import net.prototux.aare.service.ProjectionService
+import net.prototux.aare.transport.wireless.CarCompanion
+import net.prototux.aare.transport.wireless.HandshakeChoice
 import net.prototux.aare.ui.car.WALLPAPER_NAMES
 import net.prototux.aare.ui.theme.PhoneTheme
 import net.prototux.aare.ui.theme.brandAccentScheme
@@ -289,9 +310,11 @@ private fun Home() {
                         Page.CONNECTION -> item { ConnectionSettings(settings, refresh) }
                         Page.CAR_DATA -> item { CarDataCard() }
                         Page.ADVANCED -> {
+                            item { RootCard(settings) }
                             item { HeadUnitServerSettings(settings) }
                             item { CertificatesCard(certs, state) }
                             item { VehicleOverridesCard() }
+                            item { CarQuirksCard(settings) }
                             item { LogCard() }
                         }
                     }
@@ -977,9 +1000,10 @@ private fun Setup(state: ProjectionService.State, refresh: Int, recheck: () -> U
             Manifest.permission.READ_CONTACTS, Manifest.permission.READ_PHONE_STATE, Manifest.permission.READ_CALENDAR))
     }
     @Suppress("UNUSED_EXPRESSION") refresh
+    val privileged = rememberPrivileged()
     val perms = runtimePerms.all(::granted)
-    val notificationAccess = NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
-    val audio = CaptureMethods.audioPolicyAvailable(ctx) || CaptureMethods.shizukuAvailable() || CaptureMethods.rootAvailable(ctx) || state.audioCapture
+    val notificationAccess = Capability.NOTIFICATION_LISTENER.granted(ctx)
+    val audio = Capability.PRIVILEGED_AUDIO.granted(ctx) || privileged.audioShizuku || privileged.audioRoot || state.audioCapture
     if (perms && notificationAccess && audio) return
 
     Section(stringResource(R.string.setup_finish_title)) {
@@ -1039,16 +1063,23 @@ private fun Context.startSafely(intent: Intent, fallback: Intent? = null) {
 @Composable
 private fun ConnectionSettings(settings: Settings, refresh: Int) {
     var wireless by remember { mutableStateOf(settings.wireless) }
+    var wirelessCompat by remember { mutableStateOf(settings.wirelessCompatibility) }
     var checkUpdates by remember { mutableStateOf(settings.checkUpdates) }
     var fps60 by remember { mutableStateOf(settings.prefer60fps) }
     var maxH by remember { mutableIntStateOf(settings.maxVideoHeight) }
     var forceH264 by remember { mutableStateOf(settings.forceH264) }
+    var softwareH264 by remember { mutableStateOf(settings.softwareH264Encoder) }
+    var constantBitrate by remember { mutableStateOf(settings.constantBitrateVideo) }
     var resume by remember { mutableStateOf(settings.resumeMedia) }
+    var pauseWhileRecording by remember { mutableStateOf(settings.pauseWhileRecording) }
+    var callsOnSpeaker by remember { mutableStateOf(settings.callsOnPhoneSpeaker) }
+    var resumeAfterCall by remember { mutableStateOf(settings.resumeAfterCall) }
+    var callsToCar by remember { mutableStateOf(settings.callsToCar) }
+    var autoPair by remember { mutableStateOf(settings.autoPairCarBluetooth) }
     var cars by remember { mutableStateOf(settings.knownCars) }
     var carGps by remember { mutableStateOf(settings.carGpsForPhone) }
     var btAddr by remember { mutableStateOf(settings.phoneBluetoothAddress) }
     var connectNowTarget by remember { mutableStateOf(settings.wirelessConnectNowTarget) }
-    var compatMode by remember { mutableStateOf(settings.wirelessCompatMode) }
     var videoBitrate by remember { mutableIntStateOf(settings.videoBitrateMbps) }
     var obdEnabled by remember { mutableStateOf(settings.obdEnabled) }
     var obdAddr by remember { mutableStateOf(settings.obdDeviceAddress) }
@@ -1059,22 +1090,40 @@ private fun ConnectionSettings(settings: Settings, refresh: Int) {
     DisposableEffect(pinned) { onDispose(pinned.listen { pins = pinned.all }) }
     // Read here, not in the Section's lambda, so coming back from Developer options re-checks it.
     @Suppress("UNUSED_EXPRESSION") refresh
-    val mockAllowed = PhoneLocationFeed.allowed(ctx)
+    val mockAllowed = Capability.MOCK_LOCATION.granted(ctx)
+    val backgroundLocation = Capability.BACKGROUND_LOCATION.granted(ctx)
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Section(stringResource(R.string.setup_section_connecting)) {
             Toggle(stringResource(R.string.setup_toggle_wireless_title), stringResource(R.string.setup_toggle_wireless_subtitle), wireless) { wireless = it; settings.wireless = it; if (it) ProjectionService.probeWireless(ctx) }
+            if (wireless) {
+                Spacer(Modifier.height(8.dp))
+                Choices(stringResource(R.string.setup_choice_wireless_compat), listOf(
+                    HandshakeChoice.AUTO to stringResource(R.string.setup_choice_wireless_compat_auto),
+                    HandshakeChoice.BUILT_IN to stringResource(R.string.setup_choice_wireless_compat_builtin),
+                    HandshakeChoice.ADAPTER to stringResource(R.string.setup_choice_wireless_compat_adapter),
+                ), wirelessCompat) { wirelessCompat = it; settings.wirelessCompatibility = it }
+                Text(stringResource(R.string.setup_hint_wireless_compat), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Toggle(stringResource(R.string.setup_toggle_resume_music_title), stringResource(R.string.setup_toggle_resume_music_subtitle), resume) { resume = it; settings.resumeMedia = it }
-            Spacer(Modifier.height(8.dp))
-            Choices(stringResource(R.string.setup_choice_wireless_compat), listOf(
-                Settings.WIRELESS_COMPAT_AUTO to stringResource(R.string.setup_choice_wireless_compat_auto),
-                Settings.WIRELESS_COMPAT_ON to stringResource(R.string.setup_choice_wireless_compat_on),
-                Settings.WIRELESS_COMPAT_OFF to stringResource(R.string.setup_choice_wireless_compat_off),
-            ), compatMode) { compatMode = it; settings.wirelessCompatMode = it }
-            Text(stringResource(R.string.setup_choice_wireless_compat_subtitle), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            TextButton(onClick = {
-                settings.forgetWirelessProfiles()
-                Toast.makeText(ctx, R.string.setup_wireless_compat_forgotten, Toast.LENGTH_SHORT).show()
-            }) { Text(stringResource(R.string.setup_wireless_compat_forget)) }
+            Toggle(stringResource(R.string.setup_toggle_pause_while_recording_title), stringResource(R.string.setup_toggle_pause_while_recording_subtitle), pauseWhileRecording) {
+                pauseWhileRecording = it; settings.pauseWhileRecording = it
+            }
+            Toggle(stringResource(R.string.setup_toggle_calls_speaker_title), stringResource(R.string.setup_toggle_calls_speaker_subtitle), callsOnSpeaker) {
+                callsOnSpeaker = it; settings.callsOnPhoneSpeaker = it
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Toggle(stringResource(R.string.setup_toggle_resume_after_call_title), stringResource(R.string.setup_toggle_resume_after_call_subtitle), resumeAfterCall) {
+                    resumeAfterCall = it; settings.resumeAfterCall = it
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !callsOnSpeaker) {
+                Toggle(stringResource(R.string.setup_toggle_calls_to_car_title), stringResource(R.string.setup_toggle_calls_to_car_subtitle), callsToCar) {
+                    callsToCar = it; settings.callsToCar = it
+                }
+            }
+            Toggle(stringResource(R.string.setup_toggle_auto_pair_title), stringResource(R.string.setup_toggle_auto_pair_subtitle), autoPair) {
+                autoPair = it; settings.autoPairCarBluetooth = it
+            }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(btAddr, { btAddr = it; settings.phoneBluetoothAddress = it.trim() }, Modifier.fillMaxWidth(),
                 label = { Text(stringResource(R.string.setup_bt_address_label)) },
@@ -1114,17 +1163,45 @@ private fun ConnectionSettings(settings: Settings, refresh: Int) {
                     singleLine = true)
             }
         }
+        if (wireless && CarCompanion.supported(ctx)) CompanionCars(settings, pins.keys)
         Section(stringResource(R.string.setup_section_updates)) {
             Toggle(stringResource(R.string.setup_toggle_updates_title), stringResource(R.string.setup_toggle_updates_subtitle), checkUpdates) {
                 checkUpdates = it; settings.checkUpdates = it; UpdateChecker.refresh(ctx)
             }
         }
         Section(stringResource(R.string.setup_section_location)) {
+            val locationPrivileged = rememberPrivileged()
+            if (locationPrivileged.locationBridge) {
+                var bridge by remember { mutableStateOf(settings.locationForCarApps) }
+                Toggle(stringResource(R.string.setup_toggle_location_for_car_apps_title), stringResource(R.string.setup_toggle_location_for_car_apps_subtitle), bridge) {
+                    bridge = it; settings.locationForCarApps = it
+                }
+            }
+            if (locationPrivileged.locationSwitch) {
+                var locationOn by remember { mutableStateOf(settings.locationOnInCar) }
+                Toggle(stringResource(R.string.setup_toggle_location_on_title), stringResource(R.string.setup_toggle_location_on_subtitle), locationOn) {
+                    locationOn = it; settings.locationOnInCar = it
+                }
+                var locationOff by remember { mutableStateOf(settings.locationOffAfterCar) }
+                Toggle(stringResource(R.string.setup_toggle_location_off_title), stringResource(R.string.setup_toggle_location_off_subtitle), locationOff) {
+                    locationOff = it; settings.locationOffAfterCar = it
+                }
+                if (locationOff) {
+                    var offAlways by remember { mutableStateOf(settings.locationOffAlways) }
+                    Toggle(stringResource(R.string.setup_toggle_location_off_always_title), stringResource(R.string.setup_toggle_location_off_always_subtitle), offAlways) {
+                        offAlways = it; settings.locationOffAlways = it
+                    }
+                }
+            }
             Toggle(stringResource(R.string.setup_toggle_car_gps_title), stringResource(R.string.setup_toggle_car_gps_subtitle), carGps) {
                 carGps = it; settings.carGpsForPhone = it
             }
             if (carGps) Check(stringResource(R.string.setup_check_mock_location_title), stringResource(R.string.setup_check_mock_location_subtitle), mockAllowed) {
-                ctx.startSafely(Intent(AndroidSettings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS), appDetails(ctx))
+                Capability.MOCK_LOCATION.fixIntent(ctx)?.let { ctx.startSafely(it, appDetails(ctx)) } ?: ctx.startSafely(appDetails(ctx))
+            }
+            if (Capability.BACKGROUND_LOCATION.appliesOn(Build.VERSION.SDK_INT)) {
+                Check(stringResource(R.string.setup_check_background_location_title), stringResource(R.string.setup_check_background_location_subtitle),
+                    backgroundLocation) { Capability.BACKGROUND_LOCATION.fixIntent(ctx)?.let { ctx.startSafely(it, appDetails(ctx)) } ?: ctx.startSafely(appDetails(ctx)) }
             }
         }
         Section(stringResource(R.string.setup_section_video)) {
@@ -1144,6 +1221,14 @@ private fun ConnectionSettings(settings: Settings, refresh: Int) {
                 videoBitrate = it.toInt(); settings.videoBitrateMbps = videoBitrate
             }
             Toggle(stringResource(R.string.setup_toggle_force_h264_title), stringResource(R.string.setup_toggle_force_h264_subtitle), forceH264) { forceH264 = it; settings.forceH264 = it }
+            if (forceH264) {
+                Toggle(stringResource(R.string.setup_toggle_software_h264_title), stringResource(R.string.setup_toggle_software_h264_subtitle), softwareH264) {
+                    softwareH264 = it; settings.softwareH264Encoder = it
+                }
+            }
+            Toggle(stringResource(R.string.setup_toggle_constant_bitrate_title), stringResource(R.string.setup_toggle_constant_bitrate_subtitle), constantBitrate) {
+                constantBitrate = it; settings.constantBitrateVideo = it
+            }
         }
         Section(stringResource(R.string.setup_section_your_cars)) {
             if (cars.isEmpty()) Text(stringResource(R.string.setup_cars_empty), style = MaterialTheme.typography.bodyMedium)
@@ -1231,9 +1316,10 @@ private fun MessageSettings(settings: Settings, refresh: Int) {
     var aloud by remember { mutableStateOf(settings.readMessagesAloud) }
     var dnd by remember { mutableStateOf(settings.dndWhileDriving) }
     var autoReply by remember { mutableStateOf(settings.autoReply) }
+    var voiceReply by remember { mutableStateOf(settings.voiceReply) }
     var replyText by remember { mutableStateOf(settings.autoReplyText) }
     @Suppress("UNUSED_EXPRESSION") refresh
-    val access = NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
+    val access = Capability.NOTIFICATION_LISTENER.granted(ctx)
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
     Section(stringResource(R.string.msg_settings_title)) {
         if (!access) Check(stringResource(R.string.setup_check_notification_access_title), stringResource(R.string.msg_check_notification_access_subtitle), false) {
@@ -1250,7 +1336,7 @@ private fun MessageSettings(settings: Settings, refresh: Int) {
         Toggle(stringResource(R.string.msg_toggle_dnd_title), stringResource(R.string.msg_toggle_dnd_subtitle), dnd) {
             dnd = it; settings.dndWhileDriving = it
         }
-        if (dnd) Check(stringResource(R.string.msg_check_dnd_access_title), stringResource(R.string.msg_check_dnd_access_subtitle), DrivingMode.accessGranted(ctx)) {
+        if (dnd) Check(stringResource(R.string.msg_check_dnd_access_title), stringResource(R.string.msg_check_dnd_access_subtitle), Capability.DO_NOT_DISTURB.granted(ctx)) {
             ctx.startSafely(Intent(AndroidSettings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS), appDetails(ctx))
         }
         Toggle(stringResource(R.string.msg_toggle_autoreply_title), stringResource(R.string.msg_toggle_autoreply_subtitle), autoReply) {
@@ -1258,6 +1344,9 @@ private fun MessageSettings(settings: Settings, refresh: Int) {
         }
         if (autoReply) OutlinedTextField(replyText, { replyText = it; settings.autoReplyText = it }, Modifier.fillMaxWidth().padding(top = 8.dp),
             label = { Text(stringResource(R.string.msg_autoreply_field_label)) }, singleLine = true)
+        Toggle(stringResource(R.string.msg_toggle_voice_reply_title), stringResource(R.string.msg_toggle_voice_reply_subtitle), voiceReply) {
+            voiceReply = it; settings.voiceReply = it
+        }
     }
     }
 }
@@ -1452,27 +1541,31 @@ private fun decodeWallpaper(context: android.content.Context, uri: Uri, maxPx: I
 @Composable
 private fun AudioSettings(settings: Settings, state: ProjectionService.State, refresh: Int, recheck: () -> Unit) {
     val ctx = LocalContext.current
+    val live by CaptureStatus.live.collectAsState()
     var enabled by remember { mutableStateOf(settings.carAudio) }
+    var forced by remember { mutableStateOf(settings.forcedCaptureMethod) }
+    var mutePhone by remember { mutableStateOf(settings.mutePhoneWhileCapturing) }
+    var keepNotifications by remember { mutableStateOf(settings.keepNotificationsWhileCapturing) }
+    var fullVolume by remember { mutableStateOf(settings.carAudioFullVolume) }
+    var carMic by remember { mutableStateOf(settings.carMicForPhoneApps) }
     val consent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == android.app.Activity.RESULT_OK && r.data != null) ProjectionService.giveAudioConsent(ctx, r.resultCode, r.data!!)
         recheck()
     }
-    DisposableEffect(Unit) {
-        val l = Shizuku.OnRequestPermissionResultListener { _, _ -> recheck() }
-        runCatching { Shizuku.addRequestPermissionResultListener(l) }
-        onDispose { runCatching { Shizuku.removeRequestPermissionResultListener(l) } }
-    }
+    val privileged = rememberPrivileged()
     @Suppress("UNUSED_EXPRESSION") refresh
-    val policy = CaptureMethods.audioPolicyAvailable(ctx)
-    val shizuku = CaptureMethods.shizukuAvailable()
-    val shizukuAsk = CaptureMethods.shizukuNeedsPermission()
-    val root = CaptureMethods.rootAvailable(ctx)
-    val best = when {
-        policy -> CaptureMethod.AUDIO_POLICY
-        shizuku -> CaptureMethod.SHIZUKU_POLICY
-        root -> CaptureMethod.SHIZUKU
-        state.audioCapture -> CaptureMethod.PLAYBACK_CAPTURE
-        else -> null
+    val setup = CaptureMethods.setup(ctx, state.audioCapture, privileged)
+    val report = CaptureStatus.report(setup, live, settings.captureRefusals, forced)
+    val shown = report.methods.filter { it.method != CaptureMethod.AUDIO_POLICY || setup.privileged }
+    val best = report.active
+    val shizukuAsk = privileged.shizukuNeedsPermission
+    val allowCapture: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= 34 && keepNotifications) {
+            Toast.makeText(ctx, R.string.audio_capture_pick_any_app, Toast.LENGTH_LONG).show()
+        }
+        val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
+        consent.launch(if (Build.VERSION.SDK_INT >= 34) mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            else mpm.createScreenCaptureIntent())
     }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Section(stringResource(R.string.audio_settings_title)) {
@@ -1482,42 +1575,66 @@ private fun AudioSettings(settings: Settings, state: ProjectionService.State, re
             Spacer(Modifier.height(4.dp))
             Text(best?.let { stringResource(R.string.audio_using_method, it.label) } ?: stringResource(R.string.audio_no_method),
                 style = MaterialTheme.typography.bodyMedium, color = if (best == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(8.dp))
+            Choices(stringResource(R.string.audio_how_title), listOf("auto" to stringResource(R.string.audio_force_automatic)) + shown.map { it.method.name to stringResource(it.method.title) },
+                forced?.name ?: "auto") { v ->
+                forced = CaptureMethod.entries.firstOrNull { it.name == v }
+                settings.forcedCaptureMethod = forced
+            }
         }
         Section(stringResource(R.string.audio_section_methods)) {
-            Check(CaptureMethod.AUDIO_POLICY.label,
-                if (policy) stringResource(R.string.audio_policy_ready)
-                else stringResource(R.string.audio_policy_not_ready),
-                policy) {
-                ctx.startSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/athanasso/AARE#car-audio")))
-            }
-            Check(CaptureMethod.SHIZUKU.label,
-                when {
-                    shizuku -> stringResource(R.string.audio_shizuku_ready)
-                    root -> stringResource(R.string.audio_root_ready)
-                    Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> stringResource(R.string.audio_shizuku_needs_android12)
-                    shizukuAsk -> stringResource(R.string.audio_shizuku_tap_allow)
-                    else -> stringResource(R.string.audio_shizuku_or_root_hint)
-                },
-                shizuku || root) {
-                when {
-                    shizukuAsk -> runCatching { Shizuku.requestPermission(SHIZUKU_REQUEST) }
-                    shizuku || root -> Unit
-                    // Check for root (prompts su on a rooted phone); otherwise point to Shizuku.
-                    else -> CaptureMethods.checkRoot { granted ->
-                        android.os.Handler(android.os.Looper.getMainLooper()).post {
-                            if (granted) { settings.rootAudio = true; recheck() }
-                            else ctx.startSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
-                        }
+            for (e in shown) {
+                val ok = e.state == CaptureStatus.State.IN_USE || e.state == CaptureStatus.State.BACKUP
+                val subtitle = when (e.reason) {
+                    CaptureStatus.Reason.ROOT_NOT_ALLOWED -> stringResource(R.string.audio_action_allow_root)
+                    CaptureStatus.Reason.SHIZUKU_NOT_RUNNING -> stringResource(R.string.audio_action_open_shizuku)
+                    CaptureStatus.Reason.SHIZUKU_NOT_ALLOWED -> stringResource(R.string.audio_action_allow_shizuku)
+                    CaptureStatus.Reason.NO_CONSENT -> stringResource(R.string.audio_playback_not_ready)
+                    null -> if (e.state == CaptureStatus.State.IN_USE) stringResource(R.string.audio_state_in_use) else stringResource(R.string.audio_state_backup)
+                    else -> e.reason.name.lowercase().replace('_', ' ')
+                }
+                Check(stringResource(e.method.title), subtitle, ok) {
+                    when {
+                        e.reason == CaptureStatus.Reason.ROOT_NOT_ALLOWED -> Root.ask(ctx) { recheck() }
+                        e.reason == CaptureStatus.Reason.SHIZUKU_NOT_ALLOWED && shizukuAsk -> runCatching { Shizuku.requestPermission(SHIZUKU_REQUEST) }
+                        e.reason == CaptureStatus.Reason.SHIZUKU_NOT_RUNNING -> ctx.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")?.let { ctx.startSafely(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                            ?: ctx.startSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+                        e.method == CaptureMethod.PLAYBACK_CAPTURE -> allowCapture()
+                        else -> ctx.startSafely(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/athanasso/AARE#car-audio")))
                     }
                 }
             }
-            Check(CaptureMethod.PLAYBACK_CAPTURE.label,
-                if (state.audioCapture) stringResource(R.string.audio_playback_ready)
-                else stringResource(R.string.audio_playback_not_ready),
-                state.audioCapture) {
-                val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
-                consent.launch(if (Build.VERSION.SDK_INT >= 34) mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-                    else mpm.createScreenCaptureIntent())
+        }
+        Section(stringResource(R.string.audio_section_car_mic)) {
+            Toggle(stringResource(R.string.audio_toggle_car_mic_title), stringResource(R.string.audio_toggle_car_mic_subtitle), carMic) {
+                carMic = it; settings.carMicForPhoneApps = it
+            }
+            if (carMic) {
+                val ready = privileged.carMic
+                Text(stringResource(when {
+                    ready -> R.string.audio_car_mic_ready
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> R.string.audio_car_mic_needs_android10
+                    else -> R.string.audio_car_mic_needs_shizuku
+                }), style = MaterialTheme.typography.bodyMedium, color = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+            }
+        }
+        Section(stringResource(R.string.audio_sound_title)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Toggle(stringResource(R.string.audio_toggle_full_volume_title), stringResource(R.string.audio_toggle_full_volume_subtitle), fullVolume) {
+                    fullVolume = it; settings.carAudioFullVolume = it
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                Toggle(stringResource(R.string.audio_toggle_mute_phone_title), stringResource(R.string.audio_toggle_mute_phone_subtitle), mutePhone) {
+                    mutePhone = it; settings.mutePhoneWhileCapturing = it
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 34) {
+                Toggle(
+                    stringResource(R.string.audio_toggle_keep_notifications_title),
+                    stringResource(if (keepNotifications) R.string.audio_toggle_keep_notifications_on else R.string.audio_toggle_keep_notifications_off),
+                    keepNotifications,
+                ) { keepNotifications = it; settings.keepNotificationsWhileCapturing = it }
             }
         }
     }
@@ -1731,7 +1848,9 @@ private fun StandaloneAppsSection(
     allowed: Set<String>,
     onAllowedChange: (Set<String>) -> Unit,
 ) {
-    val available = remember { AppLauncher.available(ctx) }
+    val available = rememberPrivileged(ctx).appLauncher
+    var keepAwake by remember { mutableStateOf(settings.standaloneKeepScreenAwake) }
+    var mediaVideo by remember { mutableStateOf(settings.mediaVideo) }
     Section(stringResource(R.string.standalone_section_title)) {
         Text(stringResource(R.string.standalone_section_warning), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         Spacer(Modifier.height(8.dp))
@@ -1743,6 +1862,12 @@ private fun StandaloneAppsSection(
                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
         }
         if (enabled) {
+            Toggle(stringResource(R.string.standalone_keep_awake_title), stringResource(R.string.standalone_keep_awake_subtitle), keepAwake) {
+                keepAwake = it; settings.standaloneKeepScreenAwake = it
+            }
+            Toggle(stringResource(R.string.standalone_media_video_title), stringResource(R.string.standalone_media_video_subtitle), mediaVideo) {
+                mediaVideo = it; settings.mediaVideo = it
+            }
             Text(stringResource(R.string.standalone_nav_hint), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
             var searchQuery by remember { mutableStateOf("") }
@@ -1832,6 +1957,8 @@ private fun AssistantCard(settings: Settings) {
     val choices = remember { Assistants.query(ctx, CarAppCatalog.query(ctx)) }
     val phoneDefault = remember { Assistants.phoneDefault(ctx) }
     var chosen by remember { mutableStateOf(settings.assistantPackage) }
+    var onCarScreen by remember { mutableStateOf(settings.assistantOnCarScreen) }
+    val launcherAvailable = rememberPrivileged().appLauncher
     fun choose(pkg: String?) { chosen = pkg; settings.assistantPackage = pkg }
     Section(stringResource(R.string.assistant_settings_title)) {
         val defaultLabel = phoneDefault?.let { pkg -> choices.firstOrNull { it.packageName == pkg }?.label ?: Assistants.label(ctx, pkg) ?: pkg }
@@ -1841,17 +1968,42 @@ private fun AssistantCard(settings: Settings) {
             app = null, selected = chosen == null, onSelect = { choose(null) },
         )
         val hasCarAppSubtitle = stringResource(R.string.assistant_has_car_app_subtitle)
+        val opensOnCarScreenSubtitle = stringResource(R.string.assistant_opens_on_car_screen)
         val opensOnPhoneSubtitle = stringResource(R.string.assistant_opens_on_phone)
         choices.forEach { app ->
             AssistantRow(
                 title = app.label,
-                subtitle = if (app.hasCarApp) hasCarAppSubtitle else opensOnPhoneSubtitle,
+                subtitle = when {
+                    app.hasCarApp -> hasCarAppSubtitle
+                    onCarScreen && launcherAvailable -> opensOnCarScreenSubtitle
+                    else -> opensOnPhoneSubtitle
+                },
                 app = app, selected = chosen == app.packageName, onSelect = { choose(app.packageName) },
             )
         }
         Spacer(Modifier.height(8.dp))
         Text(stringResource(R.string.assistant_hint),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (launcherAvailable) {
+            Spacer(Modifier.height(8.dp))
+            Toggle(
+                stringResource(R.string.assistant_car_screen_toggle_title),
+                stringResource(R.string.assistant_car_screen_toggle_subtitle),
+                onCarScreen,
+            ) { onCarScreen = it; settings.assistantOnCarScreen = it }
+        }
+        var stopStyle by remember { mutableStateOf(settings.assistantStopStyle) }
+        Spacer(Modifier.height(8.dp))
+        Choices(stringResource(R.string.assistant_stop_style_title), listOf(
+            Settings.ASSISTANT_STOP_VOICE_BUTTON to stringResource(R.string.assistant_stop_style_voice_button),
+            Settings.ASSISTANT_STOP_RED_RESTART to stringResource(R.string.assistant_stop_style_red_restart),
+            Settings.ASSISTANT_STOP_RED_STOP to stringResource(R.string.assistant_stop_style_red_stop),
+        ), stopStyle) { stopStyle = it; settings.assistantStopStyle = it }
+        var links by remember { mutableStateOf(settings.assistantLinks) }
+        Spacer(Modifier.height(8.dp))
+        Toggle(stringResource(R.string.assistant_links_title), stringResource(R.string.assistant_links_subtitle), links) {
+            links = it; settings.assistantLinks = it
+        }
     }
 }
 
@@ -2119,19 +2271,35 @@ private fun xyz(v: CarData.Vector3): String? =
 @Composable
 private fun VehicleOverridesCard() {
     val ctx = LocalContext.current
+    val settings = remember { Settings(ctx) }
+    var carFixes by remember { mutableStateOf(settings.builtInCarFixes) }
     val file = remember { net.prototux.aare.car.VehicleOverrides.file(ctx) }
     var count by remember { mutableIntStateOf(net.prototux.aare.car.VehicleOverrides.ruleCount(ctx)) }
+    var problem by remember { mutableStateOf(net.prototux.aare.car.VehicleOverrides.problem(ctx)) }
     val import = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         runCatching {
             ctx.contentResolver.openInputStream(uri)?.use { input -> file.outputStream().use { input.copyTo(it) } }
         }.onFailure { Toast.makeText(ctx, it.message, Toast.LENGTH_SHORT).show() }
         count = net.prototux.aare.car.VehicleOverrides.ruleCount(ctx)
+        problem = net.prototux.aare.car.VehicleOverrides.problem(ctx)
     }
     Section(stringResource(R.string.vehicles_section_title)) {
         Text(stringResource(R.string.vehicles_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
+        Toggle(stringResource(R.string.vehicles_builtin_fixes_title), stringResource(R.string.vehicles_builtin_fixes_subtitle), carFixes) {
+            carFixes = it; settings.builtInCarFixes = it
+        }
+        Spacer(Modifier.height(8.dp))
         Text(stringResource(R.string.vehicles_rule_count, count), style = MaterialTheme.typography.bodyMedium)
+        problem?.let { p ->
+            Text(
+                if (p.line != null && p.column != null) stringResource(R.string.vehicles_malformed_at, p.line, p.column, p.reason)
+                else stringResource(R.string.vehicles_malformed, p.reason),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
         Text(file.absolutePath, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
             color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 2.dp))
         Row {
@@ -2140,8 +2308,161 @@ private fun VehicleOverridesCard() {
                 runCatching { file.parentFile?.mkdirs(); file.writeText(net.prototux.aare.car.VehicleOverrides.template()) }
                     .onFailure { Toast.makeText(ctx, it.message, Toast.LENGTH_SHORT).show() }
                 count = net.prototux.aare.car.VehicleOverrides.ruleCount(ctx)
+                problem = net.prototux.aare.car.VehicleOverrides.problem(ctx)
                 Toast.makeText(ctx, file.absolutePath, Toast.LENGTH_LONG).show()
             }) { Text(stringResource(R.string.vehicles_template)) }
+        }
+    }
+}
+
+@Composable
+private fun CompanionCars(settings: Settings, trustedKeys: Set<String>) {
+    val ctx = LocalContext.current
+    var cars by remember { mutableStateOf(CarCompanion.cars(ctx)) }
+    var shizukuWifi by remember { mutableStateOf(settings.companionWifiShizuku) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val confirm = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { cars = CarCompanion.cars(ctx) }
+    val candidates = trustedKeys.map { it.uppercase() }.filter { android.bluetooth.BluetoothAdapter.checkBluetoothAddress(it) && cars.none { c -> c.address == it } }.sorted()
+    Section(stringResource(R.string.setup_section_companion)) {
+        Text(stringResource(R.string.setup_companion_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        cars.forEach { car ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.DirectionsCar, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(14.dp))
+                Text(car.name, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = { CarCompanion.remove(ctx, car); cars = CarCompanion.cars(ctx) }) { Text(stringResource(R.string.setup_action_forget)) }
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) candidates.forEach { address ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(headUnitLabel(ctx, address), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = {
+                    failure = null
+                    CarCompanion.associate(ctx, address,
+                        onPending = { confirm.launch(IntentSenderRequest.Builder(it).build()) },
+                        onDone = { ok, why -> cars = CarCompanion.cars(ctx); failure = if (ok) null else why.orEmpty() })
+                }) { Text(stringResource(R.string.setup_action_associate)) }
+            }
+        }
+        if (cars.isEmpty() && candidates.isEmpty()) Text(stringResource(R.string.setup_companion_empty), style = MaterialTheme.typography.bodyMedium)
+        failure?.let { Text(stringResource(R.string.setup_companion_failed, it), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+        if (cars.isNotEmpty()) Toggle(stringResource(R.string.setup_toggle_companion_shizuku_title), stringResource(R.string.setup_toggle_companion_shizuku_subtitle), shizukuWifi) {
+            shizukuWifi = it; settings.companionWifiShizuku = it
+        }
+    }
+}
+
+@Composable
+private fun RootCard(settings: Settings) {
+    val ctx = LocalContext.current
+    val privileged = rememberPrivileged()
+    var allowed by remember { mutableStateOf(settings.rootAllowed) }
+    var asking by remember { mutableStateOf(false) }
+    var refused by remember { mutableStateOf(false) }
+    var noAnswer by remember { mutableStateOf(false) }
+    val found = remember { Root.found() }
+    val usable = allowed && !privileged.rootRefused
+    Section(stringResource(R.string.root_title)) {
+        Toggle(stringResource(R.string.root_toggle_title), stringResource(when {
+            asking -> R.string.root_asking
+            usable -> R.string.root_allowed
+            refused || privileged.rootRefused -> R.string.root_refused
+            noAnswer -> R.string.root_no_answer
+            found -> R.string.root_found
+            else -> R.string.root_not_found
+        }), usable) { on ->
+            if (!on) {
+                Root.forbid(ctx)
+                allowed = false
+            } else if (!asking) {
+                asking = true
+                refused = false
+                noAnswer = false
+                Root.ask(ctx) { granted ->
+                    asking = false
+                    allowed = granted
+                    refused = !granted && Privileged.state.value.rootRefused
+                    noAnswer = !granted && !refused
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuirkRow(title: String, subtitle: String, value: QuirkChoice, onLabel: String, offLabel: String, onSelect: (QuirkChoice) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(6.dp))
+        val options = listOf(QuirkChoice.AUTOMATIC to stringResource(R.string.quirks_automatic), QuirkChoice.ON to onLabel, QuirkChoice.OFF to offLabel)
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            options.forEachIndexed { i, (v, label) ->
+                SegmentedButton(selected = v == value, onClick = { onSelect(v) }, shape = SegmentedButtonDefaults.itemShape(i, options.size)) {
+                    Text(label, maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CarQuirksCard(settings: Settings) {
+    val ctx = LocalContext.current
+    val known = remember { KnownHeadUnits(ctx) }
+    val car = remember { settings.lastHeadUnit?.takeIf { known.carName(it) != null } }
+    Section(stringResource(R.string.quirks_section_title)) {
+        Text(stringResource(R.string.quirks_subtitle), style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(4.dp))
+        Text(stringResource(R.string.quirks_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(8.dp))
+        if (car == null) {
+            Text(stringResource(R.string.quirks_no_car), style = MaterialTheme.typography.bodyMedium)
+        } else {
+            CarQuirkRows(car, known)
+        }
+    }
+}
+
+@Composable
+private fun CarQuirkRows(car: String, known: KnownHeadUnits) {
+    var q by remember(car) { mutableStateOf(known.quirks(car)) }
+    fun set(next: QuirkSettings) { q = next; known.setQuirks(car, next) }
+    val on = stringResource(R.string.quirks_on)
+    val off = stringResource(R.string.quirks_off)
+    Text(stringResource(R.string.quirks_for_car, known.carName(car).orEmpty().ifBlank { car }), style = MaterialTheme.typography.titleSmall)
+    QuirkRow(stringResource(R.string.quirks_pixel_aspect_title), stringResource(R.string.quirks_pixel_aspect_subtitle), q.pixelAspect, on, off) { set(q.copy(pixelAspect = it)) }
+    QuirkRow(stringResource(R.string.quirks_video_resolutions_title), stringResource(R.string.quirks_video_resolutions_subtitle), q.videoResolutions, on, off) { set(q.copy(videoResolutions = it)) }
+    QuirkRow(stringResource(R.string.quirks_single_channel_capture_title), stringResource(R.string.quirks_single_channel_capture_subtitle), q.singleChannelCapture, on, off) { set(q.copy(singleChannelCapture = it)) }
+    QuirkRow(stringResource(R.string.quirks_wifi_media_silence_title), stringResource(R.string.quirks_wifi_media_silence_subtitle), q.wifiMediaStartSilence, on, off) { set(q.copy(wifiMediaStartSilence = it)) }
+    QuirkRow(stringResource(R.string.quirks_wifi_guidance_silence_title), stringResource(R.string.quirks_wifi_guidance_silence_subtitle), q.wifiGuidanceStartSilence, on, off) { set(q.copy(wifiGuidanceStartSilence = it)) }
+    QuirkRow(stringResource(R.string.quirks_media_on_gain_transient_title), stringResource(R.string.quirks_media_on_gain_transient_subtitle), q.mediaOnGainTransient, on, off) { set(q.copy(mediaOnGainTransient = it)) }
+    QuirkRow(stringResource(R.string.quirks_pause_on_guidance_only_title), stringResource(R.string.quirks_pause_on_guidance_only_subtitle), q.pauseOnGuidanceOnly, on, off) { set(q.copy(pauseOnGuidanceOnly = it)) }
+    QuirkRow(stringResource(R.string.quirks_ask_again_when_refused_title), stringResource(R.string.quirks_ask_again_when_refused_subtitle), q.askAgainWhenRefused, on, off) { set(q.copy(askAgainWhenRefused = it)) }
+    QuirkRow(stringResource(R.string.quirks_wireless_title), stringResource(R.string.quirks_wireless_subtitle), q.wireless,
+        stringResource(R.string.quirks_wireless_allow), stringResource(R.string.quirks_wireless_block)) { set(q.copy(wireless = it)) }
+    QuirkRow(stringResource(R.string.quirks_changing_wifi_title), stringResource(R.string.quirks_changing_wifi_subtitle), q.changingWifi, on, off) { set(q.copy(changingWifi = it)) }
+    QuirkRow(stringResource(R.string.quirks_force_electric_title), stringResource(R.string.quirks_force_electric_subtitle), q.forceElectric, on, off) { set(q.copy(forceElectric = it)) }
+    QuirkRow(stringResource(R.string.quirks_exit_to_car_title), stringResource(R.string.quirks_exit_to_car_subtitle), q.exitToCar, on, off) { set(q.copy(exitToCar = it)) }
+    QuirkRow(stringResource(R.string.quirks_mic_setup_title), stringResource(R.string.quirks_mic_setup_subtitle), q.micSetup, on, off) { set(q.copy(micSetup = it)) }
+    QuirkRow(stringResource(R.string.quirks_video_headers_once_title), stringResource(R.string.quirks_video_headers_once_subtitle), q.videoHeadersOnce, on, off) { set(q.copy(videoHeadersOnce = it)) }
+    QuirkRow(stringResource(R.string.quirks_start_video_on_focus_title), stringResource(R.string.quirks_start_video_on_focus_subtitle), q.startVideoOnFocus, on, off) { set(q.copy(startVideoOnFocus = it)) }
+    AskProjectionRow(q.askProjectionSeconds) { set(q.copy(askProjectionSeconds = it)) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AskProjectionRow(value: Int?, onSelect: (Int?) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
+        Text(stringResource(R.string.quirks_ask_projection_title), style = MaterialTheme.typography.bodyLarge)
+        Text(stringResource(R.string.quirks_ask_projection_subtitle), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(6.dp))
+        val options = listOf<Pair<Int?, String>>(null to stringResource(R.string.quirks_automatic), 0 to stringResource(R.string.quirks_off)) +
+            QuirkSettings.ASK_PROJECTION_CHOICES.map { it to stringResource(R.string.quirks_seconds, it) }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEach { (v, label) ->
+                FilterChip(selected = v == value, onClick = { onSelect(v) }, label = { Text(label, maxLines = 1) })
+            }
         }
     }
 }

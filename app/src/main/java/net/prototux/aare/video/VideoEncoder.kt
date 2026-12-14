@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 
@@ -30,6 +31,7 @@ enum class VideoCodecKind(val label: String, val mime: String, val profile: Int?
 /**
  * Hardware video encoder fed by a Surface (a virtual display renders into it); H.264 by default,
  * or another [VideoCodecKind] the head unit asked for and the phone can encode in hardware.
+ * H.264 can use the phone's software encoder instead, as an opt-in (see [softwareH264]).
  *
  * Head units decode Annex-B access units, the same thing the official app sends; H.264 uses
  * Baseline/Constrained Baseline. Output buffers are copied into pooled arrays with [headroom] free
@@ -43,13 +45,31 @@ class VideoEncoder(
     /** The starting bitrate; [setBitrate] changes it while running. */
     val bitrate: Int = defaultBitrate(width, height, fps),
     private val headroom: Int = 10,
+    /**
+     * Constant bitrate instead of variable, if the encoder supports it: every frame stays near the
+     * bitrate, where variable bitrate sends very large frames when the whole picture changes (a
+     * mirrored phone screen, a video), which some head units drop the link over. Costs sharpness on
+     * busy pictures.
+     */
+    private val constantBitrate: Boolean = false,
+    /** SPS/PPS only in the codec config, not repeated before key frames (vehicles.json `videoHeadersOnce`). */
+    private val headersOnce: Boolean = false,
+    /**
+     * Opt-in (Settings.softwareH264Encoder): H.264 from the phone's software encoder instead of the
+     * default one, for head units that play the default encoder's stream as a slideshow. If the
+     * phone has no software encoder or it fails to start, the default encoder is used.
+     */
+    private val softwareH264: Boolean = false,
     private val sink: Sink,
 ) {
     interface Sink {
         /** SPS/PPS. Sent once before the first frame, and again whenever the encoder restarts. */
         fun onCodecConfig(data: ByteArray, offset: Int, length: Int)
 
-        /** One access unit. [data] has [offset] bytes of headroom; give it back with [recycle]. */
+        /**
+         * One access unit. [data] has [offset] bytes of headroom; give it back with [recycle].
+         * [ptsUs] is on the elapsedRealtime clock, the one media is stamped with.
+         */
         fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyFrame: Boolean)
 
         fun onError(e: Exception)
@@ -63,8 +83,29 @@ class VideoEncoder(
     private val pool = ArrayDeque<ByteArray>()
 
     fun start() {
+        if (kind == VideoCodecKind.H264 && softwareH264) {
+            val name = runCatching { softwareH264Encoder(encoderNames(kind.mime)) }.getOrNull()
+            if (name == null) {
+                net.prototux.aare.SessionAapLog.i("video encoder: no software H.264 encoder on this phone, default encoder used")
+            } else {
+                try {
+                    startCodec(name)
+                    net.prototux.aare.SessionAapLog.i("video encoder: software H.264 encoder $name in use")
+                    return
+                } catch (e: Exception) {
+                    // startCodec released what it made: the default path below starts from scratch.
+                    net.prototux.aare.SessionAapLog.w("video encoder: software H.264 encoder $name failed, default encoder used", e)
+                }
+            }
+        }
+        startCodec(null)
+    }
+
+    /** [preferredName] null: the encoder MediaCodecList picks for the format (the default path). */
+    private fun startCodec(preferredName: String?) {
         val t = HandlerThread("aare-video-enc", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).also { it.start() }
         thread = t
+        var bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
         // Built afresh for each attempt (MediaFormat.removeKey is Android 10+).
         fun format(dropped: Set<String>) = MediaFormat.createVideoFormat(kind.mime, width, height).apply {
             fun int(key: String, value: Int) { if (key !in dropped) setInteger(key, value) }
@@ -75,14 +116,14 @@ class VideoEncoder(
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             kind.profile?.let { int(MediaFormat.KEY_PROFILE, it) }
             kind.levelFor(width, height, fps)?.let { int(MediaFormat.KEY_LEVEL, it) }
-            int(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            int(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
             // Keep frames flowing on a static screen so the head unit's decoder never stalls.
             if (MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER !in dropped) setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 1_000_000L / 5)
             int(MediaFormat.KEY_PRIORITY, 0) // realtime
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) int(MediaFormat.KEY_LATENCY, 1)
             int(MediaFormat.KEY_MAX_B_FRAMES, 0)
             // SPS/PPS before every key frame, so a head unit that resets its decoder can resync.
-            int(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+            if (!headersOnce) int(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
         // Until the codec runs, a failure must release what was made so far: the caller never
         // gets an encoder to stop, and a leaked codec holds one of the few hardware instances.
@@ -90,8 +131,14 @@ class VideoEncoder(
         var surface: Surface? = null
         try {
             var format = format(emptySet())
-            val name = MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format)
+            val name = preferredName ?: MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format)
             c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(kind.mime)
+            if (constantBitrate) {
+                val cbr = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                val supported = runCatching { c.codecInfo.getCapabilitiesForType(kind.mime).encoderCapabilities?.isBitrateModeSupported(cbr) == true }.getOrDefault(false)
+                if (supported) bitrateMode = cbr
+                Log.i(TAG, "constant bitrate ${if (supported) "on" else "not supported by ${c.name}, variable kept"}")
+            }
             // Encoders differ in which tuning keys they accept: drop them step by step until one works.
             val fallbacks = listOf(
                 emptyList(),
@@ -116,7 +163,7 @@ class VideoEncoder(
                     break
                 } catch (e: Exception) {
                     lastError = e
-                    Log.w(TAG, "encoder ${c.name} rejected $format: ${e.message}")
+                    net.prototux.aare.SessionAapLog.w("video encoder ${c.name} rejected $format: ${e.message}")
                     runCatching { c.reset() }
                 }
             }
@@ -125,7 +172,7 @@ class VideoEncoder(
             c.start()
             inputSurface = surface
             codec = c
-            Log.i(TAG, "encoder ${c.name} ${width}x$height@$fps ${bitrate / 1000} kb/s")
+            net.prototux.aare.SessionAapLog.i("video encoder ${c.name} ${width}x$height@$fps ${bitrate / 1000} kb/s")
         } catch (e: Throwable) {
             surface?.let { runCatching { it.release() } }
             c?.let { runCatching { it.release() } }
@@ -193,7 +240,7 @@ class VideoEncoder(
                     } else {
                         val out = obtain(headroom + info.size)
                         buf.get(out, headroom, info.size)
-                        sink.onFrame(out, headroom, info.size, info.presentationTimeUs,
+                        sink.onFrame(out, headroom, info.size, info.presentationTimeUs + bootClockOffsetUs(),
                             info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0)
                     }
                 }
@@ -209,12 +256,19 @@ class VideoEncoder(
         }
 
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-            Log.i(TAG, "encoder output format $format")
+            net.prototux.aare.SessionAapLog.i("video encoder output: $format")
         }
     }
 
     companion object {
         private const val TAG = "AareVideoEnc"
+
+        /**
+         * From the clock the input surface stamps frames with (System.nanoTime, which stops in deep
+         * sleep) to elapsedRealtime (which doesn't): the clock media is timestamped on.
+         * Read per frame: the two drift apart each time the phone sleeps.
+         */
+        private fun bootClockOffsetUs() = SystemClock.elapsedRealtimeNanos() / 1_000 - System.nanoTime() / 1_000
 
         fun defaultBitrate(w: Int, h: Int, fps: Int): Int {
             // ~0.12 bits per pixel per frame: crisp UI text without saturating USB 2 / Wi-Fi,
@@ -229,7 +283,26 @@ class VideoEncoder(
             return (w * h * fps * bpp).toInt().coerceIn(2_000_000, max)
         }
 
-        /** Whether the phone has a hardware encoder for [kind] (we never software-encode video). */
+        /**
+         * Software H.264 encoders by preference: the Codec2 one (Android 10 and later), then the
+         * OMX one older releases ship. Some releases list both names for the same encoder.
+         */
+        internal val SOFTWARE_H264_ENCODERS = listOf("c2.android.avc.encoder", "OMX.google.h264.encoder")
+
+        /** The software H.264 encoder to use among the phone's [encoders] (names), or null for the default. */
+        internal fun softwareH264Encoder(encoders: Collection<String>): String? =
+            SOFTWARE_H264_ENCODERS.firstOrNull { it in encoders }
+
+        /** Names of the phone's encoders for [mime]. */
+        private fun encoderNames(mime: String): List<String> =
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { info -> info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) } }
+                .map { it.name }
+
+        /**
+         * Whether the phone has a hardware encoder for [kind]. Video is hardware-encoded unless the
+         * user opts in to the software H.264 encoder.
+         */
         fun hardwareEncodes(kind: VideoCodecKind): Boolean {
             val probe = MediaFormat.createVideoFormat(kind.mime, 1280, 720).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)

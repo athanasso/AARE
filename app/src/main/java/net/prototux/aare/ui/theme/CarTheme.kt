@@ -248,6 +248,23 @@ private val CarShapes = Shapes(
     extraLarge = RoundedCornerShape(24.dp),
 )
 
+@androidx.compose.runtime.Immutable
+data class CarColors(
+    val accept: Color = Color(0xFF2E7D32),
+    val decline: Color = Color(0xFFC62828),
+    val onCall: Color = Color.White,
+    val red: Color = Color(0xFFEF5350),
+    val green: Color = Color(0xFF66BB6A),
+    val blue: Color = Color(0xFF42A5F5),
+    val yellow: Color = Color(0xFFFFCA28),
+    val inkOnLight: Color = Color(0xFF101418),
+)
+
+val LocalCarColors = staticCompositionLocalOf { CarColors() }
+
+@Composable
+fun OverMap(content: @Composable () -> Unit) = content()
+
 @Composable
 fun CarTheme(night: Boolean, theme: String = "obsidian", content: @Composable () -> Unit) {
     val darkColors = when (theme.lowercase()) {

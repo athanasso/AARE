@@ -3,6 +3,10 @@ package net.prototux.aare
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import net.prototux.aare.aap.wireless.WirelessHandshake
+import net.prototux.aare.audio.CaptureMethod
+import net.prototux.aare.car.CarKeyMapCodec
+import net.prototux.aare.transport.wireless.HandshakeChoice
 import java.util.UUID
 
 /** User settings, in one SharedPreferences file. */
@@ -54,6 +58,30 @@ class Settings(context: Context) {
     var wireless: Boolean
         get() = prefs.getBoolean("wireless", true)
         set(v) = prefs.edit { putBoolean("wireless", v) }
+
+    /** Associate car over CompanionDeviceManager and approve car Wi-Fi via Shizuku when possible. */
+    var companionWifiShizuku: Boolean
+        get() = prefs.getBoolean("companion_wifi_shizuku", false)
+        set(v) = prefs.edit { putBoolean("companion_wifi_shizuku", v) }
+
+    /**
+     * The wireless bootstrap's order of answers (HandshakeChoice): [HandshakeChoice.AUTO],
+     * [HandshakeChoice.BUILT_IN], or [HandshakeChoice.ADAPTER].
+     */
+    var wirelessCompatibility: String
+        get() = prefs.getString("wireless_compatibility", null) ?: HandshakeChoice.AUTO
+        set(v) = prefs.edit { putString("wireless_compatibility", v) }
+
+    val wirelessHandshakes: Map<String, WirelessHandshake>
+        get() = HandshakeChoice.parse(wirelessHandshakeEntries)
+
+    fun rememberWirelessHandshake(address: String, handshake: WirelessHandshake) {
+        val entries = HandshakeChoice.remember(wirelessHandshakeEntries, address, handshake)
+        prefs.edit { putString("wireless_handshakes", entries.joinToString("\n")) }
+    }
+
+    private val wirelessHandshakeEntries: List<String>
+        get() = prefs.getString("wireless_handshakes", null)?.split('\n')?.filter { it.isNotBlank() } ?: emptyList()
 
     /**
      * Fortuner fork: the bonded device name (substring, case-insensitive) the "Connect now" button
@@ -131,6 +159,21 @@ class Settings(context: Context) {
     var forceH264: Boolean
         get() = prefs.getBoolean("force_h264", false)
         set(v) = prefs.edit { putBoolean("force_h264", v) }
+
+    /** Use Android's software H.264 encoder when H.264 is forced (for head units that choke on HW encoder). */
+    var softwareH264Encoder: Boolean
+        get() = prefs.getBoolean("software_h264_encoder", false)
+        set(v) = prefs.edit { putBoolean("software_h264_encoder", v) }
+
+    /** Encode at constant bitrate (CBR) when supported by the encoder. */
+    var constantBitrateVideo: Boolean
+        get() = prefs.getBoolean("constant_bitrate_video", false)
+        set(v) = prefs.edit { putBoolean("constant_bitrate_video", v) }
+
+    /** Apply built-in vehicles.json optIn car fixes. */
+    var builtInCarFixes: Boolean
+        get() = prefs.getBoolean("builtin_car_fixes", false)
+        set(v) = prefs.edit { putBoolean("builtin_car_fixes", v) }
 
     /** Custom video bitrate in Mbps: 0 = automatic default, or 4, 8, 12, 16, 20 Mbps. */
     var videoBitrateMbps: Int
@@ -248,6 +291,21 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("auto_speaker_on_call", true)
         set(v) = prefs.edit { putBoolean("auto_speaker_on_call", v) }
 
+    /** Upstream alias for [autoSpeakerOnCall] so both existing and ported code share the preference. */
+    var callsOnPhoneSpeaker: Boolean
+        get() = autoSpeakerOnCall
+        set(v) { autoSpeakerOnCall = v }
+
+    /** Resume media after a phone call ends when Android 12+ reports the focus loss was from a call. */
+    var resumeAfterCall: Boolean
+        get() = prefs.getBoolean("resume_after_call", false)
+        set(v) = prefs.edit { putBoolean("resume_after_call", v) }
+
+    /** Move calls to the car's Bluetooth hands-free link while connected (Android 12+). */
+    var callsToCar: Boolean
+        get() = prefs.getBoolean("calls_to_car", false)
+        set(v) = prefs.edit { putBoolean("calls_to_car", v) }
+
     /** Custom hardware / steering wheel key remapping. */
     fun keyRemapFor(code: Int): String? = prefs.getString("key_remap_$code", null)
     fun setKeyRemap(code: Int, action: String?) {
@@ -268,6 +326,64 @@ class Settings(context: Context) {
     var rootAudio: Boolean
         get() = prefs.getBoolean("root_audio", false)
         set(v) = prefs.edit { putBoolean("root_audio", v) }
+
+    /** Unified root permission across audio, launcher, assistant, and location. */
+    var rootAllowed: Boolean
+        get() = prefs.getBoolean("root_allowed", prefs.getBoolean("root_audio", false))
+        set(v) = prefs.edit { putBoolean("root_allowed", v); remove("root_audio") }
+
+    var mutePhoneWhileCapturing: Boolean
+        get() = prefs.getBoolean("mute_phone_capturing", false)
+        set(v) = prefs.edit { putBoolean("mute_phone_capturing", v) }
+
+    var keepNotificationsWhileCapturing: Boolean
+        get() = prefs.getBoolean("keep_notifications_capturing", false)
+        set(v) = prefs.edit { putBoolean("keep_notifications_capturing", v) }
+
+    var carAudioFullVolume: Boolean
+        get() = prefs.getBoolean("car_audio_full_volume", false)
+        set(v) = prefs.edit { putBoolean("car_audio_full_volume", v) }
+
+    var carAudioFullVolumeLeft: Boolean
+        get() = prefs.getBoolean("car_audio_full_volume_left", false)
+        set(v) = prefs.edit { putBoolean("car_audio_full_volume_left", v) }
+
+    var carMicForPhoneApps: Boolean
+        get() = prefs.getBoolean("car_mic_for_phone_apps", true)
+        set(v) = prefs.edit { putBoolean("car_mic_for_phone_apps", v) }
+
+    var autoPairCarBluetooth: Boolean
+        get() = prefs.getBoolean("auto_pair_car_bluetooth", false)
+        set(v) = prefs.edit { putBoolean("auto_pair_car_bluetooth", v) }
+
+    fun settleDefaults() {
+        if (prefs.contains("defaults_settled")) return
+        val fresh = prefs.all.isEmpty()
+        prefs.edit {
+            if (!prefs.contains("car_audio_full_volume")) putBoolean("car_audio_full_volume", fresh)
+            putBoolean("defaults_settled", true)
+        }
+    }
+
+    var captureRefusals: Map<CaptureMethod, net.prototux.aare.audio.CaptureStatus.Refusal>
+        get() = net.prototux.aare.audio.CaptureStatus.decode(prefs.getString("capture_refusals", null))
+        set(v) = prefs.edit { if (v.isEmpty()) remove("capture_refusals") else putString("capture_refusals", net.prototux.aare.audio.CaptureStatus.encode(v)) }
+
+    var forcedCaptureMethod: CaptureMethod?
+        get() = prefs.getString(CAPTURE_METHOD_KEY, null)?.let { name -> CaptureMethod.entries.firstOrNull { it.name == name } }
+        set(v) = prefs.edit { if (v == null) remove(CAPTURE_METHOD_KEY) else putString(CAPTURE_METHOD_KEY, v.name) }
+
+    var assistantOnCarScreen: Boolean
+        get() = prefs.getBoolean("assistant_on_car_screen", false)
+        set(v) = prefs.edit { putBoolean("assistant_on_car_screen", v) }
+
+    var assistantStopStyle: String
+        get() = prefs.getString("assistant_stop", ASSISTANT_STOP_VOICE_BUTTON) ?: ASSISTANT_STOP_VOICE_BUTTON
+        set(v) = prefs.edit { putString("assistant_stop", v) }
+
+    var assistantLinks: Boolean
+        get() = prefs.getBoolean("assistant_links", false)
+        set(v) = prefs.edit { putBoolean("assistant_links", v) }
 
     /**
      * Package of the assistant the steering-wheel voice button opens (a car app such as Lapin, or a
@@ -316,10 +432,65 @@ class Settings(context: Context) {
         get() = prefs.getFloat("call_bar_y", 0f)
         set(v) = prefs.edit { putFloat("call_bar_y", v) }
 
+    /** Keep standalone apps active when Android links their display to the phone display. */
+    var standaloneKeepScreenAwake: Boolean
+        get() = prefs.getBoolean("standalone_keep_screen_awake", false)
+        set(v) = prefs.edit { putBoolean("standalone_keep_screen_awake", v) }
+
     /** While connected, the car's GPS becomes the phone's location (needs AARE as mock location app). */
     var carGpsForPhone: Boolean
         get() = prefs.getBoolean("car_gps", true)
         set(v) = prefs.edit { putBoolean("car_gps", v) }
+
+    var locationForCarApps: Boolean
+        get() = prefs.getBoolean("location_for_car_apps", true)
+        set(v) = prefs.edit { putBoolean("location_for_car_apps", v) }
+
+    var locationOnInCar: Boolean
+        get() = prefs.getBoolean("location_on_in_car", false)
+        set(v) = prefs.edit { putBoolean("location_on_in_car", v) }
+
+    var locationOffAfterCar: Boolean
+        get() = prefs.getBoolean("location_off_after_car", false)
+        set(v) = prefs.edit { putBoolean("location_off_after_car", v) }
+
+    var locationOffAlways: Boolean
+        get() = prefs.getBoolean("location_off_always", false)
+        set(v) = prefs.edit { putBoolean("location_off_always", v) }
+
+    var pauseWhileRecording: Boolean
+        get() = prefs.getBoolean("pause_while_recording", false)
+        set(v) = prefs.edit { putBoolean("pause_while_recording", v) }
+
+    var mutedMessageApps: Set<String>
+        get() = prefs.getStringSet("muted_message_apps", emptySet()).orEmpty()
+        set(v) = prefs.edit { putStringSet("muted_message_apps", HashSet(v)) }
+
+    var voiceReply: Boolean
+        get() = prefs.getBoolean("voice_reply", false)
+        set(v) = prefs.edit { putBoolean("voice_reply", v) }
+
+    var carKeysSeen: Map<Int, String>
+        get() = CarKeyMapCodec.decode(prefs.getStringSet("car_keys_seen", emptySet()).orEmpty())
+        set(v) = prefs.edit { putStringSet("car_keys_seen", CarKeyMapCodec.encode(v)) }
+
+    fun rememberCarKey(code: Int, name: String) {
+        val seen = carKeysSeen
+        if (seen[code] == name) return
+        carKeysSeen = seen + (code to name)
+    }
+
+    var carKeyMap: Map<Int, String>
+        get() = CarKeyMapCodec.decode(prefs.getStringSet("car_key_map", emptySet()).orEmpty())
+        set(v) = prefs.edit { putStringSet("car_key_map", CarKeyMapCodec.encode(v)) }
+
+    var lastHeadUnit: String?
+        get() = prefs.getString("last_head_unit", null)
+        set(v) = prefs.edit { putString("last_head_unit", v) }
+
+    var carChrome: String
+        get() = prefs.getString("car_chrome", CHROME_AUTO) ?: CHROME_AUTO
+        set(v) = prefs.edit { putString("car_chrome", v) }
 
     /** Start the last media app playing when the car connects. */
     var resumeMedia: Boolean
@@ -428,6 +599,50 @@ class Settings(context: Context) {
         get() = prefs.getString("cert_expiry_warning_dismissed_for", null)
         set(v) = prefs.edit { if (v == null) remove("cert_expiry_warning_dismissed_for") else putString("cert_expiry_warning_dismissed_for", v) }
 
+    var mediaVideo: Boolean
+        get() = prefs.getBoolean("media_video", false)
+        set(v) = prefs.edit { putBoolean("media_video", v) }
+
+    var nowPlayingVisual: String
+        get() = prefs.getString("now_playing_visual", VISUAL_OFF) ?: VISUAL_OFF
+        set(v) = prefs.edit { putString("now_playing_visual", v) }
+
+    var visualizerFullScreen: Boolean
+        get() = prefs.getBoolean("visualizer_full_screen", false)
+        set(v) = prefs.edit { putBoolean("visualizer_full_screen", v) }
+
+    var visualizerColors: String
+        get() = prefs.getString("visualizer_colors", VISUAL_COLORS_SPECTRAL) ?: VISUAL_COLORS_SPECTRAL
+        set(v) = prefs.edit { putString("visualizer_colors", v) }
+
+    var visualizerBars: String
+        get() = if (prefs.getString("visualizer_bars", null) == VISUAL_BARS_SQUARE) VISUAL_BARS_SQUARE else VISUAL_BARS_ROUNDED
+        set(v) = prefs.edit { putString("visualizer_bars", v) }
+
+    var visualizerOpacityPct: Int
+        get() = prefs.getInt("visualizer_opacity_pct", 100).coerceIn(VISUAL_OPACITY_MIN, 100)
+        set(v) = prefs.edit { putInt("visualizer_opacity_pct", v.coerceIn(VISUAL_OPACITY_MIN, 100)) }
+
+    var visualizerOnCard: Boolean
+        get() = prefs.getBoolean("visualizer_on_card", nowPlayingVisual != VISUAL_OFF)
+        set(v) = prefs.edit { putBoolean("visualizer_on_card", v) }
+
+    var visualizerPeaks: Boolean
+        get() = prefs.getBoolean("visualizer_peaks", true)
+        set(v) = prefs.edit { putBoolean("visualizer_peaks", v) }
+
+    var visualizerFall: String
+        get() = prefs.getString("visualizer_fall", VISUAL_FALL_NORMAL) ?: VISUAL_FALL_NORMAL
+        set(v) = prefs.edit { putString("visualizer_fall", v) }
+
+    var visualizerArtBackground: Boolean
+        get() = prefs.getBoolean("visualizer_art_background", true)
+        set(v) = prefs.edit { putBoolean("visualizer_art_background", v) }
+
+    var visualizerDelayMs: Int
+        get() = prefs.getInt("visualizer_delay_ms", 0).coerceIn(VISUAL_DELAY_MIN_MS, VISUAL_DELAY_MAX_MS)
+        set(v) = prefs.edit { putInt("visualizer_delay_ms", v.coerceIn(VISUAL_DELAY_MIN_MS, VISUAL_DELAY_MAX_MS)) }
+
     companion object {
         const val BROWSER_DEFAULT_URL = "https://duckduckgo.com/"
         const val RAIL_AUTO = "auto"
@@ -467,6 +682,28 @@ class Settings(context: Context) {
         const val WIRELESS_COMPAT_ON = "on"
         /** [wirelessCompatMode]: always use AARE's normal sequence. */
         const val WIRELESS_COMPAT_OFF = "off"
+        const val WIRELESS_KEY = "wireless"
+        const val CAR_AUDIO_KEY = "car_audio"
+        const val CAPTURE_METHOD_KEY = "capture_method"
+        const val ASSISTANT_STOP_VOICE_BUTTON = "voice_button"
+        const val ASSISTANT_STOP_RED_RESTART = "red_restart"
+        const val ASSISTANT_STOP_RED_STOP = "red_stop"
+        const val CHROME_AUTO = "auto"
+        const val CHROME_SHOW = "show"
+        const val CHROME_HIDE = "hide"
+        const val VISUAL_OFF = "off"
+        const val VISUAL_SPECTRUM = "spectrum"
+        const val VISUAL_COLORS_SPECTRAL = "spectral"
+        const val VISUAL_COLORS_SYSTEM = "system"
+        const val VISUAL_BARS_ROUNDED = "rounded"
+        const val VISUAL_BARS_SQUARE = "square"
+        const val VISUAL_OPACITY_MIN = 30
+        const val VISUAL_FALL_SLOW = "slow"
+        const val VISUAL_FALL_NORMAL = "normal"
+        const val VISUAL_FALL_FAST = "fast"
+        const val VISUAL_DELAY_MIN_MS = -50
+        const val VISUAL_DELAY_MAX_MS = 200
+        const val VISUAL_DELAY_STEP_MS = 10
     }
 
     fun registerListener(l: SharedPreferences.OnSharedPreferenceChangeListener) = prefs.registerOnSharedPreferenceChangeListener(l)

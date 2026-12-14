@@ -3,9 +3,12 @@ package net.prototux.aare.host
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
+import android.util.Log
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.core.graphics.drawable.toBitmap
 
 /** A Car App Library app installed on the phone. */
@@ -15,87 +18,97 @@ data class CarAppInfo(
     val icon: Bitmap?,
     val categories: Set<String>,
     val minApiLevel: Int,
-    /**
-     * The app also has what Android Auto requires of a real navigation app: the navigation
-     * templates permission, and a car service answering "navigate to" (geo:) links.
-     */
-    val navigationCapable: Boolean = false,
+    /** <uses-permission> names from the app's manifest (AndroidManifest, not the runtime grant). */
+    val requestedPermissions: Set<String>,
+    /** The installed versionCode, for per-version workarounds (see [AppQuirks]); null if unreadable. */
+    val versionCode: Long? = null,
 ) {
     val packageName: String get() = service.packageName
-    /**
-     * The NAVIGATION category is self-declared by the app, in its own manifest.
-     * Trusted for known navigation packages or any Car App Library app declaring the NAVIGATION category.
-     */
-    val isNavigation: Boolean get() = CATEGORY_NAVIGATION in categories && (isKnownNavigationPackage(packageName) || navigationCapable) && packageName !in ROGUE_NAVIGATION_PACKAGES
+    val isNavigation: Boolean get() = decideIsNavigation(categories, requestedPermissions) && packageName !in ROGUE_NAVIGATION_PACKAGES
 
     companion object {
         const val SERVICE_ACTION = "androidx.car.app.CarAppService"
+        /** Every Car App Library category starts with this; FEATURE_ ones are features, not kinds of app. */
+        const val CATEGORY_PREFIX = "androidx.car.app.category."
         const val CATEGORY_NAVIGATION = "androidx.car.app.category.NAVIGATION"
         const val CATEGORY_POI = "androidx.car.app.category.POI"
         const val CATEGORY_IOT = "androidx.car.app.category.IOT"
         const val CATEGORY_MESSAGING = "androidx.car.app.category.MESSAGING"
+        /** A media app's own settings screen: opened from the app, it's no launcher entry. */
         const val CATEGORY_SETTINGS = "androidx.car.app.category.SETTINGS"
         const val CATEGORY_CLUSTER = "androidx.car.app.category.FEATURE_CLUSTER"
         const val MIN_API_KEY = "androidx.car.app.minCarApiLevel"
-
-        /** Non-navigation apps that falsely declare the NAVIGATION category to grab the dashboard map slot. */
-        val ROGUE_NAVIGATION_PACKAGES = setOf(
-            "com.nuvio.app",
-        )
-
-        /** Popular map/navigation apps allowed onto the dashboard's map widget. Ask to add more. */
-        val KNOWN_NAVIGATION_PACKAGES = setOf(
-            "com.google.android.apps.maps", // Google Maps
-            "com.waze",                     // Waze
-            "app.vela",                     // Vela Maps
-            "sa.hudhud.maps",                // HUDHUD Maps
-            "com.sygic.aura",               // Sygic
-            "com.here.app.maps",            // HERE WeGo
-            "net.osmand", "net.osmand.plus",// OsmAnd
-            "com.tomtom.gplay.navapp",      // TomTom GO
-            "ru.yandex.yandexnavi", "ru.yandex.yandexmaps", // Yandex Navigator / Maps
-            "com.mapswithme.maps.pro",      // MAPS.ME
-            "cz.seznam.mapy",               // Mapy.cz
-            "com.citymapper.app.release",   // Citymapper
-            "app.organicmaps",              // Organic Maps
-            "app.comaps",                   // CoMaps
-            "com.generalmagic.magicearth",  // Magic Earth
-            "com.huawei.maps.app",          // Petal Maps
-            "com.mapfactor.navigator",      // MapFactor Navigator
-            "com.headunit.nav",             // Horizon Maps (and its .dev/.public/.play builds)
-        )
-
-        const val ACTION_NAVIGATE = "androidx.car.app.action.NAVIGATE"
+        /** Gates NavigationTemplate and the rest of the navigation template set. */
         const val PERMISSION_NAVIGATION_TEMPLATES = "androidx.car.app.NAVIGATION_TEMPLATES"
+        /** Gates drawing straight to the car's surface (the map canvas); navigation apps hold this too. */
+        const val PERMISSION_ACCESS_SURFACE = "androidx.car.app.ACCESS_SURFACE"
+        const val ACTION_NAVIGATE = "androidx.car.app.action.NAVIGATE"
 
-        /** In [KNOWN_NAVIGATION_PACKAGES], or a build variant of one ("com.headunit.nav.play"). */
+        val ROGUE_NAVIGATION_PACKAGES = setOf("com.nuvio.app")
+
+        val KNOWN_NAVIGATION_PACKAGES = setOf(
+            "com.google.android.apps.maps", "com.waze", "app.vela", "sa.hudhud.maps",
+            "com.sygic.aura", "com.here.app.maps", "net.osmand", "net.osmand.plus",
+            "com.tomtom.gplay.navapp", "ru.yandex.yandexnavi", "ru.yandex.yandexmaps",
+            "com.mapswithme.maps.pro", "cz.seznam.mapy", "com.citymapper.app.release",
+            "app.organicmaps", "app.comaps", "com.generalmagic.magicearth",
+            "com.huawei.maps.app", "com.mapfactor.navigator", "com.headunit.nav",
+        )
+
         fun isKnownNavigationPackage(pkg: String): Boolean =
             pkg in KNOWN_NAVIGATION_PACKAGES || KNOWN_NAVIGATION_PACKAGES.any { pkg.startsWith("$it.") }
 
-        /** Packages that provide system car framework services and must never be listed as user car apps. */
         val IGNORED_PACKAGES = setOf(
-            "com.google.android.projection.gearhead", // Android Auto host itself
-            "com.google.android.gms",                 // Google Play Services
-            "com.google.android.googlequicksearchbox",// Google App internal voice plate and dashboard services
-            "com.android.systemui",                   // System UI
-            "com.android.bluetooth",                  // Bluetooth stack
-            "com.google.android.bluetooth",           // Google Bluetooth stack
-            "com.android.bluetoothmidiservice",       // Bluetooth MIDI
-            "com.android.shell",                      // Shell
-            "com.android.settings",                   // Android Settings
-            "com.google.android.settings",            // Pixel Settings
-            "com.zhiliaoapp.musically",               // TikTok
-            "com.ss.android.ugc.trill",               // TikTok
-            "gr.cosmote.myaccount.widget",            // Cosmote carrier app
-            "gr.cosmote.whatsup",                     // Cosmote What's Up carrier app
-            "com.instagram.android",                  // Instagram
-            "com.facebook.katana",                    // Facebook
+            "com.google.android.projection.gearhead", "com.google.android.gms",
+            "com.google.android.googlequicksearchbox", "com.android.systemui",
+            "com.android.bluetooth", "com.google.android.bluetooth",
+            "com.android.bluetoothmidiservice", "com.android.shell",
+            "com.android.settings", "com.google.android.settings",
+            "com.zhiliaoapp.musically", "com.ss.android.ugc.trill",
+            "gr.cosmote.myaccount.widget", "gr.cosmote.whatsup",
+            "com.instagram.android", "com.facebook.katana",
         )
     }
 }
 
+/**
+ * Whether a Car App Library app qualifies for the navigation role (dashboard map card, nav rail
+ * slot, "navigate to"). The NAVIGATION category in the service's intent filter is only the app's
+ * own claim, declared in its manifest: any app can add it. Android Auto instead goes by whether
+ * the app actually requests the navigation-template permission, since that's what gates
+ * NavigationTemplate and the rest of the navigation template set; an app with the category but not
+ * the permission request can still use the Car App Library, just as a templated app.
+ */
+internal fun decideIsNavigation(categories: Set<String>, requestedPermissions: Set<String>): Boolean =
+    CarAppInfo.CATEGORY_NAVIGATION in categories && CarAppInfo.PERMISSION_NAVIGATION_TEMPLATES in requestedPermissions
+
+/**
+ * Whether a Car App Library service is one of the car's apps: not
+ * a service it never shows ([AppQuirks.HIDDEN_CAR_APP_SERVICES]) and not only a settings screen
+ * (SETTINGS as its one kind of app; a service that also declares, say, POI is still that app).
+ *
+ * Messaging apps (MESSAGING category) are also hidden while the Google app isn't
+ * installed and enabled. AARE deliberately doesn't: it's meant for phones without Google services
+ * too, and that rule would hide messaging apps for exactly those users.
+ */
+internal fun listedAsCarApp(packageName: String, serviceClass: String, categories: Set<String>): Boolean =
+    "$packageName/$serviceClass" !in AppQuirks.HIDDEN_CAR_APP_SERVICES &&
+        !isSettingsOnly(categories)
+
+private fun isSettingsOnly(categories: Set<String>): Boolean =
+    CarAppInfo.CATEGORY_SETTINGS in categories && categories.none {
+        it != CarAppInfo.CATEGORY_SETTINGS && it.startsWith(CarAppInfo.CATEGORY_PREFIX) &&
+            !it.startsWith(CarAppInfo.CATEGORY_PREFIX + "FEATURE_")
+    }
+
 /** Finds Car App Library apps: services answering `androidx.car.app.CarAppService`. */
 object CarAppCatalog {
+    /** Whether AARE may bind a car service guarded by [permission] (null: anyone may). */
+    internal fun canBind(permission: String?, granted: (String) -> Boolean): Boolean = permission == null || granted(permission)
+
+    private const val TAG = "CarAppCatalog"
+    // Packages already logged as category-only, so a package manager refresh doesn't repeat it.
+    private val loggedCategoryOnly = HashSet<String>()
 
     fun query(context: Context, iconSizePx: Int = 128): List<CarAppInfo> {
         val pm = context.packageManager
@@ -103,54 +116,40 @@ object CarAppCatalog {
         val flags = PackageManager.GET_META_DATA or PackageManager.GET_RESOLVED_FILTER
         val found = if (Build.VERSION.SDK_INT >= 33) pm.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(flags.toLong()))
             else @Suppress("DEPRECATION") pm.queryIntentServices(intent, flags)
-        // Packages whose car service answers "navigate to" links, which Android Auto requires of
-        // every navigation app (voice "navigate to…", other apps' directions).
-        val navigateIntent = Intent(CarAppInfo.ACTION_NAVIGATE, android.net.Uri.parse("geo:0,0?q=test"))
-        val navigateHandlers = runCatching {
-            (if (Build.VERSION.SDK_INT >= 33) pm.queryIntentServices(navigateIntent, PackageManager.ResolveInfoFlags.of(0))
-                else @Suppress("DEPRECATION") pm.queryIntentServices(navigateIntent, 0))
-                .mapNotNullTo(HashSet()) { it.serviceInfo?.packageName }
-        }.getOrDefault(emptySet<String>())
-        fun requestsNavigationTemplates(pkg: String): Boolean = runCatching {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS).requestedPermissions.orEmpty()
-                .contains(CarAppInfo.PERMISSION_NAVIGATION_TEMPLATES)
-        }.getOrDefault(false)
         return found.mapNotNull { ri ->
             val si = ri.serviceInfo ?: return@mapNotNull null
-            val appInfo = si.applicationInfo ?: return@mapNotNull null
-            if (!si.isEnabled || !appInfo.enabled) return@mapNotNull null
-            if (!si.exported) return@mapNotNull null
-            if (si.packageName == context.packageName) return@mapNotNull null
-            if (si.packageName in CarAppInfo.IGNORED_PACKAGES) return@mapNotNull null
+            if (si.packageName == context.packageName || si.packageName in CarAppInfo.IGNORED_PACKAGES) return@mapNotNull null
+            // Some car services only let Google's own car app bind them (Google's own Assistant, behind
+            // gearhead's START_PROJECTED_ACTIVITY): listed, they would only ever fail to start.
+            if (!canBind(si.permission) { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) return@mapNotNull null
             val categories = buildSet {
                 ri.filter?.categoriesIterator()?.forEach { add(it) }
             }
-            // Ignore settings-only sub-activities (e.g. YouTube Music's AndroidAutoCarAppServices)
-            if (CarAppInfo.CATEGORY_SETTINGS in categories && CarAppInfo.CATEGORY_NAVIGATION !in categories && CarAppInfo.CATEGORY_POI !in categories && CarAppInfo.CATEGORY_IOT !in categories) {
-                return@mapNotNull null
-            }
-            // Messaging apps belong under Messaging, not under CarAppCatalog
-            if (CarAppInfo.CATEGORY_MESSAGING in categories && CarAppInfo.CATEGORY_NAVIGATION !in categories && CarAppInfo.CATEGORY_POI !in categories && CarAppInfo.CATEGORY_IOT !in categories) {
-                return@mapNotNull null
-            }
-            // Real media apps (e.g. YouTube Music) belong in Media, not in CarAppCatalog
-            if (AndroidAutoApps.isKnownMedia(si.packageName)) {
-                return@mapNotNull null
-            }
+            if (!listedAsCarApp(si.packageName, si.name, categories)) return@mapNotNull null
+            val appInfo = si.applicationInfo
             val minApi = appInfo.metaData?.getInt(CarAppInfo.MIN_API_KEY, 0)?.takeIf { it > 0 }
                 ?: si.metaData?.getInt(CarAppInfo.MIN_API_KEY, 0) ?: 0
-            val label = appInfo.loadLabel(pm).toString()
-            CarAppInfo(
+            val pkgInfo = packageInfo(pm, si.packageName)
+            val requestedPermissions = pkgInfo?.requestedPermissions?.toSet() ?: emptySet()
+            val info = CarAppInfo(
                 service = ComponentName(si.packageName, si.name),
-                label = label,
-                icon = runCatching { appInfo.loadIcon(pm).toBitmap(iconSizePx, iconSizePx) }.getOrNull()
-                    ?: runCatching { si.loadIcon(pm).toBitmap(iconSizePx, iconSizePx) }.getOrNull(),
+                label = (si.loadLabel(pm).takeIf { it.isNotBlank() } ?: appInfo.loadLabel(pm)).toString(),
+                icon = runCatching { si.loadIcon(pm).toBitmap(iconSizePx, iconSizePx) }.getOrNull(),
                 categories = categories,
                 minApiLevel = minApi,
-                navigationCapable = CarAppInfo.CATEGORY_NAVIGATION in categories &&
-                    si.packageName in navigateHandlers && requestsNavigationTemplates(si.packageName),
+                requestedPermissions = requestedPermissions,
+                versionCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) },
             )
-        }.distinctBy { it.packageName }
+            if (CarAppInfo.CATEGORY_NAVIGATION in categories && !info.isNavigation && loggedCategoryOnly.add(info.packageName)) {
+                Log.i(TAG, "${info.packageName} declares the navigation category but not ${CarAppInfo.PERMISSION_NAVIGATION_TEMPLATES}: treated as a templated app")
+            }
+            info
+        }.distinctBy { it.service }
     }
+
+    /** The app's package info with its requested permissions (and its version). */
+    private fun packageInfo(pm: PackageManager, packageName: String): PackageInfo? = runCatching {
+        if (Build.VERSION.SDK_INT >= 33) pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+        else @Suppress("DEPRECATION") pm.getPackageInfo(packageName, PackageManager.GET_PERMISSIONS)
+    }.getOrNull()
 }

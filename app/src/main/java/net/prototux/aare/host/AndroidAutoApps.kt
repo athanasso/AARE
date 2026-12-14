@@ -9,6 +9,7 @@ import android.os.Build
 import android.provider.Telephony
 import androidx.core.graphics.drawable.toBitmap
 import net.prototux.aare.media.MediaDiscovery
+import net.prototux.aare.mirror.KNOWN_NAVIGATION
 import org.xmlpull.v1.XmlPullParser
 
 /** An app that declares Android Auto support but that AARE doesn't show, and why. */
@@ -22,7 +23,7 @@ data class UnsupportedCarApp(
 )
 
 /** An app on the phone listed in the car (a messaging or media app), by package. */
-data class PhoneApp(val packageName: String, val label: String, val icon: Bitmap?)
+data class PhoneApp(val packageName: String, val label: String, val icon: Bitmap?, val declaresMedia: Boolean = false)
 
 /**
  * Finds every app that declares Android Auto support (`com.google.android.gms.car.application`
@@ -122,7 +123,7 @@ object AndroidAutoApps {
                 app.packageName !in CarAppInfo.KNOWN_NAVIGATION_PACKAGES &&
                 (uses.any { it in MESSAGING_USES } || isKnownMessaging(app.packageName) || app.packageName == sms || app.packageName in carMessaging)
             }
-            .map { (app, _) -> PhoneApp(app.packageName, app.loadLabel(pm).toString(), runCatching { app.loadIcon(pm).toBitmap(iconSizePx, iconSizePx) }.getOrNull()) }
+            .map { (app, uses) -> PhoneApp(app.packageName, app.loadLabel(pm).toString(), runCatching { app.loadIcon(pm).toBitmap(iconSizePx, iconSizePx) }.getOrNull(), declaresMedia = "media" in uses) }
             + carMessaging.mapNotNull { pkg ->
                 if (pkg in CarAppInfo.IGNORED_PACKAGES || pkg in CarAppInfo.KNOWN_NAVIGATION_PACKAGES) return@mapNotNull null
                 runCatching {
@@ -133,6 +134,12 @@ object AndroidAutoApps {
             .distinctBy { it.packageName }
             .sortedBy { it.label.lowercase() }
     }
+
+    internal fun isMessaging(packageName: String, uses: Set<String>): Boolean =
+        uses.any { it in MESSAGING_USES } && packageName !in KNOWN_NAVIGATION
+
+    fun messagingOnly(messaging: List<PhoneApp>): Set<String> =
+        messaging.filterNot { it.declaresMedia }.mapTo(HashSet()) { it.packageName }
 
     /** Media apps, as the car's launcher lists them (see MediaDiscovery): one per package. */
     fun mediaApps(context: Context, iconSizePx: Int = 128): List<PhoneApp> {

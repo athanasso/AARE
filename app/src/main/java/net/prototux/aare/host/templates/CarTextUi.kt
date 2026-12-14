@@ -48,27 +48,33 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import net.prototux.aare.ui.theme.CarColors
+import net.prototux.aare.ui.theme.LocalCarColors
 
 // ---------------------------------------------------------------- colours
 
-/** True when the current theme is the night (dark) one: picks CarColor dark variants. */
-internal val ColorScheme.isNight: Boolean get() = background.luminance() < 0.5f
+/**
+ * True when the current theme is the night (dark) one: picks CarColor dark variants. A glass theme
+ * leaves the background transparent: then its text decides (light text, dark theme).
+ */
+internal val ColorScheme.isNight: Boolean
+    get() = if (background.alpha == 1f) background.luminance() < 0.5f else onBackground.luminance() > 0.5f
 
 /**
- * Maps a CarColor to the theme. PRIMARY/SECONDARY are the app's accent colours in Android Auto;
- * we cannot read the app's car theme, so they map to our accent (teal) and warm accent.
- * DEFAULT, null or unknown types give [default].
+ * Maps a CarColor to the theme. PRIMARY/SECONDARY are the app's own accent colours, from its car
+ * theme ([app]), in their day or night variant; where the app doesn't set them, the theme's accent
+ * and second accent. DEFAULT, null or unknown types give [default].
  */
-internal fun CarColor?.resolve(scheme: ColorScheme, default: Color): Color {
+internal fun CarColor?.resolve(scheme: ColorScheme, colors: CarColors, default: Color, app: AppThemeColors = AppThemeColors.NONE): Color {
     if (this == null) return default
     val night = scheme.isNight
     return when (type) {
-        CarColor.TYPE_PRIMARY -> scheme.primary
-        CarColor.TYPE_SECONDARY -> scheme.tertiary
-        CarColor.TYPE_RED -> if (night) Color(0xFFFF7A70) else Color(0xFFC62828)
-        CarColor.TYPE_GREEN -> if (night) Color(0xFF6EDB8F) else Color(0xFF1B7F3B)
-        CarColor.TYPE_BLUE -> if (night) Color(0xFF82B4FF) else Color(0xFF1A5FBF)
-        CarColor.TYPE_YELLOW -> if (night) Color(0xFFFFD45C) else Color(0xFF8A6A00)
+        CarColor.TYPE_PRIMARY -> app.primary?.let { Color(it.pick(night)) } ?: scheme.primary
+        CarColor.TYPE_SECONDARY -> app.secondary?.let { Color(it.pick(night)) } ?: scheme.tertiary
+        CarColor.TYPE_RED -> colors.red
+        CarColor.TYPE_GREEN -> colors.green
+        CarColor.TYPE_BLUE -> colors.blue
+        CarColor.TYPE_YELLOW -> colors.yellow
         CarColor.TYPE_CUSTOM -> Color(if (night) colorDark else color)
         else -> default
     }
@@ -77,14 +83,17 @@ internal fun CarColor?.resolve(scheme: ColorScheme, default: Color): Color {
 /** [CarColor.resolve] against the current MaterialTheme. */
 @Composable
 @ReadOnlyComposable
-internal fun carColor(color: CarColor?, default: Color): Color = color.resolve(MaterialTheme.colorScheme, default)
+internal fun carColor(color: CarColor?, default: Color): Color =
+    color.resolve(MaterialTheme.colorScheme, LocalCarColors.current, default, LocalTemplateHost.current.appColors)
 
 /** A CarColor that asks for something other than the default look. */
 internal fun CarColor?.isSet(): Boolean = this != null && type != CarColor.TYPE_DEFAULT
 
 /** Readable content colour on top of an arbitrary [background] (app-supplied colours). */
+@Composable
+@ReadOnlyComposable
 internal fun contentColorOn(background: Color): Color =
-    if (background.luminance() > 0.45f) Color(0xFF101414) else Color.White
+    if (background.luminance() > 0.45f) LocalCarColors.current.inkOnLight else Color.White
 
 // ---------------------------------------------------------------- text
 
@@ -109,7 +118,8 @@ internal fun CarTextView(
     textAlign: TextAlign? = null,
 ) {
     if (text == null || text.isEmpty) return
-    val candidates: List<CharSequence> = remember(text) { listOf(text.toCharSequence()) + text.variants }
+    // A variant carrying an action's countdown (see timedActionParamsMillis) is no text to show.
+    val candidates: List<CharSequence> = remember(text) { listOf(text.toCharSequence()) + text.variants.filterNot(::isTimedActionParams) }
     if (candidates.size == 1) {
         StyledText(candidates[0], modifier, style, color, maxLines, textAlign)
         return
@@ -146,8 +156,10 @@ private fun StyledText(
     val content = color.takeOrElse { style.color.takeOrElse { LocalContentColor.current } }
     val hasTimer = remember(cs) { cs is Spanned && cs.getSpans(0, cs.length, TimerSpan::class.java).isNotEmpty() }
     val now = elapsedTicker(hasTimer)
-    val styled = remember(cs, scheme, content, now) {
-        styleCarText(cs, scheme, content, now) { host.click(it) }
+    val colors = LocalCarColors.current
+    val app = host.appColors
+    val styled = remember(cs, scheme, colors, app, content, now) {
+        styleCarText(cs, scheme, colors, app, content, now) { host.click(it) }
     }
     val iconSize = with(LocalDensity.current) { (if (style.fontSize.isSpecified) style.fontSize else 24.sp).toDp() * 1.15f }
     val inline = styled.icons.associate { (id, span) ->
@@ -197,6 +209,8 @@ private class StyledCarText(val text: AnnotatedString, val icons: List<Pair<Stri
 private fun styleCarText(
     cs: CharSequence,
     scheme: ColorScheme,
+    colors: CarColors,
+    app: AppThemeColors,
     default: Color,
     nowElapsed: Long,
     onClick: (OnClickDelegate) -> Unit,
@@ -255,7 +269,7 @@ private fun styleCarText(
         val e = outIndex[en]
         if (a >= e) continue
         when (s) {
-            is ForegroundCarColorSpan -> b.addStyle(SpanStyle(color = s.color.resolve(scheme, default)), a, e)
+            is ForegroundCarColorSpan -> b.addStyle(SpanStyle(color = s.color.resolve(scheme, colors, default, app)), a, e)
             is ClickableSpan -> {
                 val delegate = s.onClickDelegate
                 b.addLink(

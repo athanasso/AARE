@@ -17,11 +17,9 @@ import androidx.car.app.navigation.model.MapWithContentTemplate
 import androidx.car.app.navigation.model.PanModeDelegate
 import androidx.car.app.navigation.model.PlaceListNavigationTemplate
 import androidx.car.app.navigation.model.RoutePreviewNavigationTemplate
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -64,12 +62,13 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.distinctUntilChanged
 import net.prototux.aare.R
-import net.prototux.aare.ui.car.carFocusHighlight
 import net.prototux.aare.ui.theme.LocalCarDimens
+import net.prototux.aare.ui.car.carClickable
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -82,6 +81,14 @@ internal class ObstructionRegistry {
 }
 
 internal val LocalObstructions = staticCompositionLocalOf<ObstructionRegistry?> { null }
+
+/**
+ * True in the dashboard's map card: the map scaffold leaves out the action strips and gestures,
+ * and templates draw only what [MapScaffold]'s `inCompact` overlay asks for (the next turn).
+ * Without this the full-screen chrome squeezed into the card covered most of it, and the app,
+ * told only the small uncovered part was visible, fitted its map into that (very zoomed in).
+ */
+internal val LocalCompactMap = staticCompositionLocalOf { false }
 
 /**
  * Marks a card/strip as covering the map: its bounds shrink the visible area reported to the
@@ -115,8 +122,13 @@ internal fun MapScaffold(
     mapActionStrip: ActionStrip?,
     panModeDelegate: PanModeDelegate?,
     modifier: Modifier = Modifier,
+    inCompact: Boolean = false,
     overlay: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
+    if (LocalCompactMap.current) {
+        CompactMapScaffold(modifier, if (inCompact) overlay else null)
+        return
+    }
     val host = LocalTemplateHost.current
     val gutter = LocalCarDimens.current.gutter
     val registry = remember { ObstructionRegistry() }
@@ -165,18 +177,39 @@ internal fun MapScaffold(
     ReportAreas(registry, panState)
 }
 
+/** The dashboard card: the map alone, plus [overlay] if the template keeps one there; taps go to the card. */
+@Composable
+private fun CompactMapScaffold(modifier: Modifier, overlay: (@Composable BoxWithConstraintsScope.() -> Unit)?) {
+    val registry = remember { ObstructionRegistry() }
+    val gutter = LocalCarDimens.current.gutter
+    Box(modifier.fillMaxSize().onGloballyPositioned { registry.map = it.boundsInRoot() }) {
+        if (overlay != null) {
+            CompositionLocalProvider(LocalObstructions provides registry, LocalInCard provides true) {
+                BoxWithConstraints(Modifier.fillMaxSize().padding(gutter)) { overlay() }
+            }
+        }
+    }
+    // Some apps put their own widgets at the bottom of the visible area, over what they draw at
+    // the bottom of the surface (HERE WeGo's speed over its logo): an optional margin lifts them.
+    val inset = with(LocalDensity.current) { LocalTemplateHost.current.mapCardBottomInsetDp.dp.toPx() }
+    ReportAreas(registry, remember { mutableStateOf(false) }, inset)
+}
+
 /** Sends visible/stable area changes (map-surface px) to the app, deduplicated. */
 @Composable
-private fun ReportAreas(registry: ObstructionRegistry, panState: androidx.compose.runtime.State<Boolean>) {
+private fun ReportAreas(registry: ObstructionRegistry, panState: androidx.compose.runtime.State<Boolean>, bottomInsetPx: Float = 0f) {
     val host = LocalTemplateHost.current
-    LaunchedEffect(registry, host) {
+    LaunchedEffect(registry, host, bottomInsetPx) {
         var lastVisible: List<Int>? = null
         var lastStable: List<Int>? = null
         snapshotFlow { Triple(registry.map, registry.rects.values.toList(), panState.value) }
             .distinctUntilChanged()
             .collect { (map, rects, pan) ->
                 if (map.width <= 0f || map.height <= 0f) return@collect
-                val free = MapGeometry.unobstructed(map.toBox(), rects.map { it.toBox() })
+                val whole = MapGeometry.unobstructed(map.toBox(), rects.map { it.toBox() })
+                // never more than a quarter of the free height, so a small card keeps a usable area
+                val inset = bottomInsetPx.coerceIn(0f, maxOf(0f, whole.height / 4f))
+                val free = MapGeometry.Box(whole.left, whole.top, whole.right, whole.bottom - inset)
                 val area = listOf(
                     (free.left - map.left).roundToInt(), (free.top - map.top).roundToInt(),
                     (free.right - map.left).roundToInt(), (free.bottom - map.top).roundToInt(),
@@ -195,6 +228,14 @@ private fun ReportAreas(registry: ObstructionRegistry, panState: androidx.compos
 }
 
 private fun Rect.toBox() = MapGeometry.Box(left, top, right, bottom)
+
+internal enum class MapGestureAction { SCALE, DRAG, IGNORE }
+
+internal fun mapGestureAction(pointerCount: Int, hadMultiplePointers: Boolean): MapGestureAction = when {
+    pointerCount >= 2 -> MapGestureAction.SCALE
+    pointerCount == 1 && !hadMultiplePointers -> MapGestureAction.DRAG
+    else -> MapGestureAction.IGNORE
+}
 
 /**
  * Map gestures in SurfaceCallback conventions: onScroll gets GestureDetector-style distances
@@ -215,29 +256,36 @@ private fun Modifier.mapGestures(host: TemplateHost, canPan: () -> Boolean, onDr
             val event = awaitPointerEvent()
             val pressed = event.changes.filter { it.pressed }
             if (pressed.isEmpty()) break
-            if (pressed.size >= 2) {
-                if (!dragging) onDragStart()
-                multiTouch = true
-                dragging = true
-                val zoom = event.calculateZoom()
-                val centroid = event.calculateCentroid(useCurrent = true)
-                if (zoom != 1f && zoom.isFinite()) host.mapScale(centroid.x, centroid.y, zoom)
-                val pan = event.calculatePan()
-                if (pan != Offset.Zero && canPan()) host.mapScroll(-pan.x, -pan.y)
-            } else {
-                val c = pressed[0]
-                tracker.addPosition(c.uptimeMillis, c.position)
-                val delta = c.positionChange()
-                if (!dragging) {
-                    slop += delta
-                    if (slop.getDistance() > viewConfiguration.touchSlop) {
-                        dragging = true
-                        onDragStart()
-                        if (canPan()) host.mapScroll(-slop.x, -slop.y)
-                    }
-                } else if (delta != Offset.Zero && canPan()) {
-                    host.mapScroll(-delta.x, -delta.y)
+            when (mapGestureAction(pressed.size, multiTouch)) {
+                MapGestureAction.SCALE -> {
+                    if (!dragging) onDragStart()
+                    multiTouch = true
+                    dragging = true
+                    val zoom = event.calculateZoom()
+                    val centroid = event.calculateCentroid(useCurrent = true)
+                    if (zoom != 1f && zoom.isFinite()) host.mapScale(centroid.x, centroid.y, zoom)
+                    // Keep scale and scroll mutually exclusive. Apps commonly synthesize a scale
+                    // gesture from onScale and end it when onScroll arrives; forwarding centroid
+                    // movement as scroll here therefore cancels every pinch frame.
                 }
+                MapGestureAction.DRAG -> {
+                    val c = pressed[0]
+                    tracker.addPosition(c.uptimeMillis, c.position)
+                    val delta = c.positionChange()
+                    if (!dragging) {
+                        slop += delta
+                        if (slop.getDistance() > viewConfiguration.touchSlop) {
+                            dragging = true
+                            onDragStart()
+                            if (canPan()) host.mapScroll(-slop.x, -slop.y)
+                        }
+                    } else if (delta != Offset.Zero && canPan()) {
+                        host.mapScroll(-delta.x, -delta.y)
+                    }
+                }
+                // Once a gesture has had two pointers, ignore its remaining one-pointer tail.
+                // Sending a drag immediately after scaling can cancel pending scale handling.
+                MapGestureAction.IGNORE -> Unit
             }
             event.changes.forEach { it.consume() }
         }
@@ -255,18 +303,22 @@ private fun Modifier.mapGestures(host: TemplateHost, canPan: () -> Boolean, onDr
 /** Width of the start-side card column: about 40% of the screen, within readable bounds. */
 internal fun BoxWithConstraintsScope.panelWidth(): Dp = (maxWidth * 0.42f).coerceIn(320.dp, 480.dp).coerceAtMost(maxWidth)
 
+/** What narrow screens leave free at the bottom end for the map action strip, beside bottom cards. */
+internal val MapActionStripRoom = 96.dp
+
 /** Narrow/portrait screens put cards above/below the map instead of beside it. */
 internal val BoxWithConstraintsScope.narrow: Boolean get() = maxWidth < 600.dp || maxHeight > maxWidth
 
 /**
  * The floating content card of map templates: start side and full height on wide screens,
- * a bottom sheet-like card on narrow ones.
+ * a bottom sheet-like card on narrow ones (the dashboard's map card, a portrait screen), which
+ * leaves the bottom end to the map action strip so its buttons stay reachable.
  */
 @Composable
 internal fun BoxWithConstraintsScope.MapContentCard(content: @Composable () -> Unit) {
     val r = LocalCarDimens.current.cardRadius
     val m = if (narrow) {
-        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(maxHeight * 0.55f)
+        Modifier.align(Alignment.BottomStart).width(maxWidth - MapActionStripRoom).height(maxHeight * 0.55f)
     } else {
         Modifier.align(Alignment.TopStart).width(panelWidth()).fillMaxHeight()
     }
@@ -378,8 +430,7 @@ private fun MapListCard(
             {
                 Box(
                     Modifier.size(LocalCarDimens.current.touchTarget).clip(CircleShape)
-                        .carFocusHighlight(CircleShape)
-                        .clickable { safeCall("onContentRefreshRequested") { d.sendContentRefreshRequested(host.done) } },
+                        .carClickable(CircleShape) { safeCall("onContentRefreshRequested") { d.sendContentRefreshRequested(host.done) } },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Icons.Rounded.Refresh, "Refresh", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(32.dp))

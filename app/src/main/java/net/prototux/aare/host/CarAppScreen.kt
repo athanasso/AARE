@@ -16,9 +16,9 @@ import androidx.car.app.navigation.model.PlaceListNavigationTemplate
 import androidx.car.app.navigation.model.RoutePreviewNavigationTemplate
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,40 +35,47 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.delay
 import net.prototux.aare.R
+import net.prototux.aare.ui.theme.OverMap
+import net.prototux.aare.host.templates.LocalCompactMap
 import net.prototux.aare.host.templates.RenderTemplate
 import net.prototux.aare.host.templates.TemplateHost
+import net.prototux.aare.ui.car.carClickable
 
 /**
  * One hosted car app on the car screen: its current template, its alerts, and loading/error
- * states. [compact] is the dashboard card version (a navigation app's map and next turn).
+ * states. [compact] is the dashboard card version (a navigation app's map and next turn): no
+ * buttons or panels over the map, so the app gets the whole card as its visible area, and a
+ * tap calls [onOpen] (the app full screen) instead of going to the map.
  */
 @Composable
-fun CarAppScreen(conn: CarAppConnection, runtime: CarRuntime, modifier: Modifier = Modifier, compact: Boolean = false) {
+fun CarAppScreen(conn: CarAppConnection, runtime: CarRuntime, modifier: Modifier = Modifier, compact: Boolean = false, onOpen: (() -> Unit)? = null) {
     DisposableEffect(conn) {
         runtime.acquireVisible(conn)
         onDispose { runtime.releaseVisible(conn) }
     }
     val host = remember(conn) { ConnectionTemplateHost(conn, runtime) }
-    // The full-screen slot's size is the app's screen (not the dashboard card's, a preview of it).
-    Box(if (compact) modifier else modifier.onSizeChanged { conn.setSlotSize(it.width, it.height) }) {
+    Box(modifier) {
         val template = conn.template
         // The map surface outlives template changes: recreating it with each new template (as a
         // navigation app sends them every second or so) blanks the map until the app redraws.
@@ -82,9 +89,16 @@ fun CarAppScreen(conn: CarAppConnection, runtime: CarRuntime, modifier: Modifier
             conn.status == CarAppConnection.Status.FAILED -> AppMessage(conn, conn.error ?: stringResource(R.string.common_something_went_wrong), retry = { conn.connect() })
             template == null -> AppMessage(conn, null, retry = null)
             // A new screen (new template id) starts fresh; refreshes keep scroll position and input.
-            else -> androidx.compose.runtime.key(conn.templateId) { RenderTemplate(template, host, Modifier.fillMaxSize()) }
+            // Over the app's map, a glass theme's cards are made solid (OverMap): readable on a day map.
+            else -> androidx.compose.runtime.key(conn.templateId) {
+                val render: @Composable () -> Unit = {
+                    CompositionLocalProvider(LocalCompactMap provides compact) { RenderTemplate(template, host, Modifier.fillMaxSize()) }
+                }
+                if (usesMap(template)) OverMap(render) else render()
+            }
         }
-        conn.alert?.let { AlertCard(it, conn, host, Modifier.align(Alignment.TopCenter)) }
+        if (compact && onOpen != null) Box(Modifier.fillMaxSize().carClickable(RectangleShape, onClick = onOpen))
+        conn.alert?.let { OverMap { AlertCard(it, conn, host, Modifier.align(Alignment.TopCenter)) } }
     }
 }
 
@@ -110,8 +124,8 @@ private fun AppMessage(conn: CarAppConnection, message: String?, retry: (() -> U
                 Spacer(Modifier.height(20.dp))
                 Text(
                     stringResource(R.string.common_try_again), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.clip(RoundedCornerShape(32.dp)).background(MaterialTheme.colorScheme.primary)
-                        .clickable(onClick = retry).padding(horizontal = 32.dp, vertical = 18.dp),
+                    modifier = Modifier.clip(MaterialTheme.shapes.extraLarge).background(MaterialTheme.colorScheme.primary)
+                        .carClickable(MaterialTheme.shapes.extraLarge, onClick = retry).padding(horizontal = 32.dp, vertical = 18.dp),
                 )
             }
         }
@@ -129,7 +143,7 @@ private fun AlertCard(alert: Alert, conn: CarAppConnection, host: TemplateHost, 
         }
     }
     Column(
-        modifier.padding(16.dp).widthIn(max = 640.dp).fillMaxWidth().clip(RoundedCornerShape(28.dp))
+        modifier.padding(16.dp).widthIn(max = 640.dp).fillMaxWidth().clip(MaterialTheme.shapes.large)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(20.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -145,8 +159,8 @@ private fun AlertCard(alert: Alert, conn: CarAppConnection, host: TemplateHost, 
                 alert.actions.forEach { action ->
                     Text(
                         action.title?.toString() ?: stringResource(R.string.common_ok), style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.clip(RoundedCornerShape(28.dp)).background(MaterialTheme.colorScheme.secondaryContainer)
-                            .clickable {
+                        modifier = Modifier.clip(MaterialTheme.shapes.large).background(MaterialTheme.colorScheme.secondaryContainer)
+                            .carClickable(MaterialTheme.shapes.large) {
                                 runCatching { action.onClickDelegate?.sendClick(host.done) }
                                 conn.dismissAlert()
                             }.padding(horizontal = 28.dp, vertical = 16.dp),
@@ -168,14 +182,16 @@ fun CarAppClusterScreen(conn: CarAppConnection, runtime: CarRuntime, modifier: M
         onDispose { runtime.releaseVisible(conn) }
     }
     val host = remember(conn) { ConnectionTemplateHost(conn, runtime) }
-    Box(modifier.onSizeChanged { conn.setSlotSize(it.width, it.height) }) { host.MapSurface(Modifier.fillMaxSize()) }
+    Box(modifier) { host.MapSurface(Modifier.fillMaxSize()) }
 }
 
 /** Bridges the renderer to one app connection. */
 private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: CarRuntime) : TemplateHost {
     override val driving: Boolean get() = runtime.ui.drivingRestricted
     override val night: Boolean get() = runtime.ui.night
+    override val touchscreen: Boolean get() = runtime.touchscreen
     override val appLabel: String get() = conn.info.label
+    override val forceIconTint: Boolean = AppQuirks.FORCE_ICON_TINT.matches(conn.info.packageName, conn.info.versionCode)
     override fun contentLimit(type: Int): Int = runtime.contentLimit(type)
     override val done = CarAppConnection.templateDone
     override fun back() = conn.back()
@@ -189,25 +205,23 @@ private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: Ca
         return Bitmap.createScaledBitmap(b, maxOf(1, (b.width * scale).toInt()), maxOf(1, (b.height * scale).toInt()), true).asImageBitmap()
     }
     override fun showParkedOnlyMessage() = runtime.notice(runtime.context.getString(R.string.notif_parked_only_title), runtime.context.getString(R.string.notif_parked_only_text))
+    override val appColors get() = conn.themeColors
+    override val timedActionParams = TemplateQuirks.timedActionParams(conn.info.packageName)
 
     @Composable
     override fun MapSurface(modifier: Modifier) {
+        SizedMapSurface(modifier)
+    }
+
+    @Composable
+    private fun SizedMapSurface(modifier: Modifier) {
         val dpi = runtime.densityDpi
-        // Each size gets a surface of its own. Handing the app the same surface resized broke its
-        // drawing: an app that drew on it (Surface.lockCanvas, as Google's navigation sample does)
-        // holds it connected, and the copy it receives again can't connect, so every frame after a
-        // resize failed and the map froze at its old size, with a black strip beside it (hiding a
-        // rail, Full / Map + Music). A new SurfaceView per size is a fresh surface: the app is told
-        // the old one is gone, then gets the new one, as when the map moves card <-> full screen.
-        // Bumped when a handed-out surface changes size: a new SurfaceView, so a new surface.
         var generation by remember { mutableStateOf(0) }
-        // The surface registered last, so leaving the screen can release it.
         val current = remember { arrayOfNulls<Any>(1) }
-        androidx.compose.runtime.key(generation) {
+        key(generation) {
             AndroidView(
-                modifier = modifier,
+                modifier = modifier.clipToBounds(),
                 factory = { ctx ->
-                    // Per SurfaceView: the old one's late surfaceDestroyed can't drop the new surface.
                     val token = Any()
                     var delivered: Pair<Int, Int>? = null
                     SurfaceView(ctx).apply {
@@ -221,9 +235,8 @@ private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: Ca
                                         current[0] = token
                                         conn.surfaceAvailable(token, holder.surface, width, height, dpi)
                                     }
-                                    now -> Unit // same size (a format change): the app keeps drawing
+                                    now -> Unit
                                     else -> {
-                                        // Resized after the app got it: take it back, and hand over a fresh one.
                                         conn.surfaceDestroyed(token)
                                         generation++
                                     }
@@ -231,9 +244,6 @@ private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: Ca
                             }
                             override fun surfaceDestroyed(holder: SurfaceHolder) = conn.surfaceDestroyed(token)
                         })
-                        // A SurfaceView only gets its surface in a drawing pass, and the car screen
-                        // draws only when something on it changes: ask for one once attached, or a
-                        // replacement made after a resize waits (map blank) until the next change.
                         post { requestLayout(); rootView.invalidate() }
                     }
                 },
@@ -242,10 +252,29 @@ private class ConnectionTemplateHost(val conn: CarAppConnection, val runtime: Ca
         DisposableEffect(Unit) { onDispose { current[0]?.let { conn.surfaceDestroyed(it) } } }
     }
 
+    override val mapCardBottomInsetDp: Int get() = 0
     override fun setVisibleArea(left: Int, top: Int, right: Int, bottom: Int) = conn.setVisibleArea(Rect(left, top, right, bottom))
     override fun setStableArea(left: Int, top: Int, right: Int, bottom: Int) = conn.setStableArea(Rect(left, top, right, bottom))
     override fun mapScroll(dx: Float, dy: Float) { conn.scroll(dx, dy) }
     override fun mapFling(vx: Float, vy: Float) { conn.fling(vx, vy) }
     override fun mapScale(focusX: Float, focusY: Float, factor: Float) { conn.scale(focusX, focusY, factor) }
     override fun mapClick(x: Float, y: Float) { conn.click(x, y) }
+}
+
+/**
+ * The dashboard card of a navigation app that runs full screen only: for
+ * versions older than the one it knows works on its dashboard ([AppQuirks.dashboardNavigationSupported]):
+ * the app's icon and name, and a tap opens it.
+ */
+@Composable
+fun CarAppLauncherCard(info: CarAppInfo, modifier: Modifier = Modifier, onOpen: () -> Unit) {
+    Column(
+        modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).carClickable(RectangleShape, onClick = onOpen).padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        info.icon?.let { Image(it.asImageBitmap(), null, Modifier.size(72.dp).clip(CircleShape)) }
+        Spacer(Modifier.height(16.dp))
+        Text(info.label, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+    }
 }

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -373,7 +374,7 @@ private fun HybridRail(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            HybridMic(state.listening, palette) { actions.assistant() }
+            HybridMic(state.listening, state.voiceButtonIsStop, palette) { actions.assistant() }
         }
         if (edgeAtEnd) edge()
     }
@@ -414,14 +415,23 @@ private fun HybridTab(kind: String, label: String, selected: Boolean, palette: H
 }
 
 @Composable
-private fun HybridMic(listening: Boolean, palette: HybridPalette, onClick: () -> Unit) {
+private fun HybridMic(listening: Boolean, stopStyle: Boolean, palette: HybridPalette, onClick: () -> Unit) {
     val ring = Brush.sweepGradient(listOf(palette.accent, palette.accent2, palette.warn, palette.bad, palette.accent))
+    val fill = when {
+        listening && stopStyle -> palette.bad
+        listening -> palette.accent
+        else -> palette.card2
+    }
     Box(
         Modifier.size(68.dp).clip(CircleShape).background(ring).padding(3.dp).clip(CircleShape)
-            .background(if (listening) palette.accent else palette.card2).clickable(onClick = onClick),
+            .background(fill).carFocusHighlight(CircleShape).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        HybridIcon("mic", if (listening) palette.onAccent else palette.text, 28.dp)
+        if (listening && stopStyle) {
+            Icon(Icons.Rounded.Stop, stringResource(R.string.assistant_stop), tint = palette.onAccent, modifier = Modifier.size(28.dp))
+        } else {
+            HybridIcon("mic", if (listening) palette.onAccent else palette.text, 28.dp)
+        }
     }
 }
 
@@ -495,7 +505,7 @@ private fun HybridBottomBar(state: CarUiState, actions: CarActions, palette: Hyb
                     if (state.unseen > 0) Box(Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 14.dp).size(13.dp).clip(CircleShape).background(palette.warn).border(2.dp, palette.card2, CircleShape))
                 }
                 Spacer(Modifier.width(12.dp))
-                PhoneStatusIcons()
+                PhoneStatusIcons(state.chrome)
             }
         }
     }

@@ -16,8 +16,8 @@ android {
         minSdk = 26
         targetSdk = 37
         // The release workflow passes the tag's version (-PversionName=1.2.3 -PversionCode=10203).
-        versionCode = providers.gradleProperty("versionCode").orNull?.toInt() ?: 10501
-        versionName = providers.gradleProperty("versionName").orNull ?: "1.5.1"
+        versionCode = providers.gradleProperty("versionCode").orNull?.toInt() ?: 10600
+        versionName = providers.gradleProperty("versionName").orNull ?: "1.6.0"
     }
 
     signingConfigs {
@@ -127,5 +127,6 @@ dependencies {
     implementation(libs.shizuku.provider)
     implementation(libs.hiddenapibypass)
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
     debugImplementation(libs.androidx.compose.ui.tooling)
 }

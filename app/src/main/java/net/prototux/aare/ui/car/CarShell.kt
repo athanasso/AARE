@@ -168,27 +168,6 @@ internal fun NavCard(state: CarUiState, actions: CarActions, navMap: @Composable
     }
 }
 
-/**
- * The dashboard's map card for a navigation phone app launched on the car screen (Google Maps
- * through Shizuku): the app draws on its own virtual display, so the card can't show its map
- * alongside the full screen. It shows the app and opens it full screen on tap.
- */
-@Composable
-internal fun StandaloneNavCard(app: CarAppEntry, modifier: Modifier, onOpen: () -> Unit) {
-    Column(
-        modifier.fillMaxSize().clickable(onClick = onOpen).padding(28.dp),
-        verticalArrangement = Arrangement.Center,
-    ) {
-        val icon = app.icon
-        if (icon != null) Image(icon.asImageBitmap(), null, Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)))
-        else Icon(Icons.Rounded.Map, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(48.dp))
-        Spacer(Modifier.height(16.dp))
-        Text(app.label, style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onSurface)
-        Spacer(Modifier.height(8.dp))
-        Text(stringResource(R.string.standalone_nav_open), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
 /** Directions from a navigation app running on the phone (Google Maps, Waze…), from its notification. */
 @Composable
 private fun GuidanceCard(g: PhoneGuidance) {

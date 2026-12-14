@@ -3,11 +3,15 @@ package net.prototux.aare.ui.car
 import android.graphics.Bitmap
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import net.prototux.aare.Settings
+import net.prototux.aare.car.CarChrome
 import net.prototux.aare.car.NextEvent
 import net.prototux.aare.car.Weather
+import net.prototux.aare.host.PhoneAssistantShown
 import net.prototux.aare.notify.PhoneGuidance
 
 /**
@@ -33,6 +37,7 @@ class CarAppEntry(
 ) {
     /** A hosted navigation app, or a navigation phone app launched on the car screen. */
     val isNav: Boolean get() = kind == CarAppKind.NAVIGATION || navigation
+    val isNavigation: Boolean get() = isNav
 }
 
 @Stable
@@ -65,7 +70,11 @@ class CarNotice(
     val timeMs: Long = System.currentTimeMillis(),
     /** A message from a contact: its text is hidden while driving, like in the messaging screens. */
     val message: Boolean = false,
+    val open: (() -> Unit)? = null,
+    val source: String? = null,
 )
+
+internal const val HISTORY_MAX = 30
 
 /** Head-unit geometry: the drawable area inside the video margins, and the rail side. */
 data class CarGeometry(
@@ -97,6 +106,17 @@ class CarUiState {
     var listening by mutableStateOf(false)
     /** Recent notifications (messages), newest first, for the notification centre. */
     val history = mutableStateListOf<CarNotice>()
+    private var cleared: List<CarNotice> = emptyList()
+    fun clearHistory() { if (history.isNotEmpty()) cleared = history.toList(); history.clear() }
+    fun restoreHistory(): Boolean {
+        if (cleared.isEmpty()) return false
+        val back = cleared
+        cleared = emptyList()
+        history.addAll(back.filter { old -> history.none { it.key == old.key } })
+        while (history.size > HISTORY_MAX) history.removeAt(history.lastIndex)
+        return true
+    }
+    fun discardCleared() { cleared = emptyList() }
     /** Notifications not seen in the notification centre yet. */
     var unseen by mutableStateOf(0)
     /** The dashboard's wallpaper: a built-in name, or "custom" with [wallpaperImage]. */
@@ -116,6 +136,16 @@ class CarUiState {
     val recentAppIds = mutableStateListOf<String>()
     /** The voice assistant showing as a bar over the screen (an app entry id), or null. */
     var assistantAppId by mutableStateOf<String?>(null)
+    var assistantStandalonePkg by mutableStateOf<String?>(null)
+    var phoneAssistant by mutableStateOf<PhoneAssistantShown?>(null)
+    var assistantStopStyle by mutableStateOf(Settings.ASSISTANT_STOP_VOICE_BUTTON)
+    val voiceButtonIsStop: Boolean
+        get() = assistantStopStyle == Settings.ASSISTANT_STOP_VOICE_BUTTON &&
+            (listening || assistantAppId != null || assistantStandalonePkg != null || phoneAssistant != null)
+    var screenWidthDp by mutableIntStateOf(0)
+    var screenHeightDp by mutableIntStateOf(0)
+    var phoneCardsShown by mutableIntStateOf(0)
+    var chrome by mutableStateOf(CarChrome.ALL)
     /** Turn-by-turn from a navigation app running on the phone (Google Maps, Waze…). */
     var phoneGuidance by mutableStateOf<PhoneGuidance?>(null)
     /** Right-hand drive: the rail goes to the right, next to the driver. */
@@ -163,3 +193,8 @@ interface CarActions {
     /** Navigate to a place (an address or a name) in the car's navigation app. */
     fun navigateTo(place: String)
 }
+
+fun messageApp(apps: List<CarAppEntry>, packageName: String): CarAppEntry? =
+    apps.filter { it.packageName == packageName }.let { own -> own.firstOrNull { it.kind == CarAppKind.MESSAGING } ?: own.firstOrNull() }
+
+internal val CarUiState.barTucked: Boolean get() = railAutoHide && !drivingRestricted

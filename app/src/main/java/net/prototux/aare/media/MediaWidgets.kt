@@ -8,7 +8,6 @@ import android.os.Build
 import android.util.Log
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -44,8 +43,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import net.prototux.aare.R
-import net.prototux.aare.ui.car.carFocusHighlight
 import net.prototux.aare.ui.theme.LocalCarDimens
+import net.prototux.aare.ui.car.carClickable
 
 /** Artwork for a browse item, loaded off the main thread; null until (or unless) it loads. */
 @Composable
@@ -68,7 +67,7 @@ internal fun rememberIcon(loader: ArtLoader, ref: IconRef?, sizePx: Int): Bitmap
 
 /** A rounded square of artwork, or a tinted placeholder icon. */
 @Composable
-internal fun ArtBox(art: Bitmap?, placeholder: ImageVector, modifier: Modifier, shape: Shape = RoundedCornerShape(16.dp)) {
+internal fun ArtBox(art: Bitmap?, placeholder: ImageVector, modifier: Modifier, shape: Shape = MaterialTheme.shapes.small) {
     if (art != null) {
         Image(art.asImageBitmap(), null, modifier.clip(shape), contentScale = ContentScale.Crop)
     } else {
@@ -87,12 +86,13 @@ internal fun CircleButton(
     filled: Boolean = false,
     enabled: Boolean = true,
     size: Dp = LocalCarDimens.current.touchTarget,
+    modifier: Modifier = Modifier,
 ) {
     val bg = if (filled) MaterialTheme.colorScheme.primary else Color.Transparent
     val fg = if (filled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     Box(
-        Modifier.size(size).clip(CircleShape).background(bg).alpha(if (enabled) 1f else 0.38f)
-            .carFocusHighlight(CircleShape).clickable(enabled = enabled, onClick = onClick),
+        modifier.size(size).clip(CircleShape).background(bg).alpha(if (enabled) 1f else 0.38f)
+            .carClickable(CircleShape, enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, label, tint = fg, modifier = Modifier.size(size * 0.47f))
@@ -105,8 +105,8 @@ internal fun Pill(text: String, selected: Boolean, onClick: () -> Unit, icon: Im
     val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
     val fg = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
     Row(
-        Modifier.height(56.dp).clip(RoundedCornerShape(28.dp)).background(bg)
-            .carFocusHighlight(RoundedCornerShape(28.dp)).clickable(onClick = onClick).padding(horizontal = 22.dp),
+        Modifier.height(56.dp).clip(MaterialTheme.shapes.large).background(bg)
+            .carClickable(MaterialTheme.shapes.large, onClick = onClick).padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {

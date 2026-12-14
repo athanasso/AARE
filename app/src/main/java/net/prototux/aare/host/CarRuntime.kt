@@ -22,6 +22,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
@@ -33,13 +34,16 @@ import net.prototux.aare.DiagLog
 import net.prototux.aare.R
 import net.prototux.aare.Settings
 import net.prototux.aare.car.Calls
+import net.prototux.aare.car.CarChrome
 import net.prototux.aare.car.DashboardInfo
 import net.prototux.aare.media.MediaHub
+import net.prototux.aare.media.pickDefaultMediaApp
 import net.prototux.aare.mirror.MirrorScreen
 import net.prototux.aare.notify.CarNotificationListener
 import net.prototux.aare.notify.MessagingScreen
 import net.prototux.aare.launch.AppLauncher
 import net.prototux.aare.notify.PhoneGuidance
+import net.prototux.aare.privileged.Privileged
 import net.prototux.aare.ui.car.BrowserScreen
 import net.prototux.aare.ui.car.CarActions
 import net.prototux.aare.ui.car.CarAppEntry
@@ -50,14 +54,17 @@ import net.prototux.aare.ui.car.CarScreen
 import net.prototux.aare.ui.car.CarSettingsScreen
 import net.prototux.aare.ui.car.CarShell
 import net.prototux.aare.ui.car.CarUiState
+import net.prototux.aare.ui.car.HISTORY_MAX
 import net.prototux.aare.ui.car.NotificationsScreen
 import net.prototux.aare.ui.car.NowPlaying
 import net.prototux.aare.ui.car.CarDataScreen
 import net.prototux.aare.ui.car.PhoneScreen
 import net.prototux.aare.ui.car.StandaloneAppScreen
 import net.prototux.aare.ui.car.StandaloneNavCard
+import net.prototux.aare.ui.car.messageApp
 import net.prototux.aare.ui.theme.CarTheme
 import net.prototux.aare.ui.theme.LocalCarDimens
+import net.prototux.aare.ui.theme.OverMap
 
 /**
  * Everything on the car screen that doesn't depend on how it reaches the car: the app list,
@@ -94,12 +101,16 @@ class CarRuntime(
     var onTrip: ((CarAppConnection, Trip?) -> Unit)? = null
     var microphone: ((sink: (ByteArray, Int, Int) -> Unit, onStopped: () -> Unit) -> MicHandle?)? = null
     var onAssistant: (() -> Unit)? = null
-    /** The screen-capture consent (car audio), which also lets the phone screen be mirrored. */
+    private val phoneAssistant = PhoneAssistantController(context, scope) { ui.phoneAssistant = it }
+    var phoneAssistantMic: ((Boolean) -> Unit)?
+        get() = phoneAssistant.carMic
+        set(value) { phoneAssistant.carMic = value }
     var projection: () -> MediaProjection? = { null }
-    /** Guidance from a navigation app on the phone (Google Maps, Waze…) changed, or ended (null). */
     var onPhoneGuidance: ((PhoneGuidance?) -> Unit)? = null
-    /** Hands the screen back to the car's own UI; null (no "Exit to car" entry) without a head unit. Set before [start]. */
     var exitToCar: (() -> Unit)? = null
+    var exitLabel: String? = null
+    var headUnitChrome: CarChrome = CarChrome.NONE
+        set(value) { field = value; ui.chrome = CarChrome.shown(settings.carChrome, value) }
 
     // ------------------------------------------------------------------ HostEnvironment
 
@@ -108,6 +119,10 @@ class CarRuntime(
     override var screenWidthDp by mutableIntStateOf(1280)
     override var screenHeightDp by mutableIntStateOf(720)
     override var densityDpi by mutableIntStateOf(160)
+    var touchscreen by mutableStateOf(true)
+    @Volatile override var carLocationShared: Boolean = settings.carGpsForPhone
+    var stopped = false
+        private set
     /**
      * Render a navigation app's live map on the dashboard's map card (not just a button). Only the
      * real car screen sets this; the phone's small preview thumbnails leave it off so they don't each
@@ -167,11 +182,13 @@ class CarRuntime(
             }
             return
         }
-        val isNavigate = action == CarContext.ACTION_NAVIGATE || intent.data?.scheme == "geo" || intent.data?.scheme == "google.navigation"
-        // As in CarContext.startCarApp's contract, an explicit component may only start the calling app itself:
-        // otherwise any app could hand another a crafted intent and take over the screen. A navigation intent
-        // naming another app goes to the driver's navigation app instead.
+        val isNavigate = action == CarContext.ACTION_NAVIGATE || isNavigationData(intent.dataString)
         val own = intent.component?.takeIf { it.packageName == from.info.packageName }
+        val standaloneNav = ui.app(ui.activeNavAppId)?.takeIf { it.kind == CarAppKind.STANDALONE && it.isNavigation }
+        if (own == null && isNavigate && standaloneNav != null && intent.data?.scheme == "geo") {
+            viewStandalone(standaloneNav, intent.data.toString())
+            return
+        }
         val target = when {
             own != null -> connections.values.firstOrNull { it.info.service == own }
                 ?: carApps.entries.firstOrNull { it.value.service == own && it.value.packageName !in settings.hiddenApps }?.let { connection(it.key) }
@@ -182,9 +199,28 @@ class CarRuntime(
             notice(from.info.label, if (isNavigate) context.getString(R.string.notif_no_nav_app) else context.getString(R.string.notif_cant_open))
             return
         }
-        val navIntent = if (isNavigate && intent.action != CarContext.ACTION_NAVIGATE) Intent(CarContext.ACTION_NAVIGATE, intent.data) else intent
-        target.connect(navIntent)
+        target.connect(if (isNavigate) navigationIntent(intent, target, forNavigationApp = own == null) else intent)
         show(target)
+    }
+
+    private fun navigationIntent(intent: Intent, target: CarAppConnection, forNavigationApp: Boolean): Intent {
+        val alias = intent.hasExtra(EXTRA_LOCATION_ALIAS)
+        var action = intent.action
+        var data = intent.dataString
+        if (forNavigationApp && !alias) {
+            val maps = data?.takeIf { it.startsWith("geo:") }?.let(::mapsUrlOf)
+            when {
+                maps != null -> { action = Intent.ACTION_VIEW; data = maps }
+                action != Intent.ACTION_VIEW -> action = CarContext.ACTION_NAVIGATE
+            }
+        }
+        val waze = AppQuirks.takesWazeNavigationFormat(target.info.packageName, target.info.versionCode)
+        val out = runCatching {
+            val req = toCarAppNavigation(action, data, locationAlias = alias, wazeFormat = waze)
+            Intent(req.action, req.data?.let(android.net.Uri::parse))
+        }.getOrNull() ?: intent
+        if (alias) intent.extras?.let(out::putExtras)
+        return out
     }
 
     override fun finish(app: CarAppConnection) {
@@ -324,6 +360,8 @@ class CarRuntime(
         ui.railAutoHide = settings.railAutoHide
         ui.homeMapMusicDefault = settings.homeMapMusicDefault
         ui.musicWidgetSize = settings.musicWidgetSize
+        ui.assistantStopStyle = settings.assistantStopStyle
+        ui.chrome = CarChrome.shown(settings.carChrome, headUnitChrome)
     }
 
     private fun syncSystemNightMode(night: Boolean) {
@@ -332,7 +370,7 @@ class CarRuntime(
                 val uiMode = context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager
                 uiMode?.nightMode = if (night) android.app.UiModeManager.MODE_NIGHT_YES else android.app.UiModeManager.MODE_NIGHT_NO
             }
-            if (net.prototux.aare.launch.AppLauncher.available(context)) {
+            if (Privileged.now(context).appLauncher) {
                 runCatching {
                     val cmd = if (night) "cmd uimode night yes" else "cmd uimode night no"
                     Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
@@ -343,7 +381,7 @@ class CarRuntime(
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
-            "car_theme", "auto_night_source", "theme_style", "rail_position", "rail_auto_hide", "car_style", "car_layout", "dark_bar", "ignore_driving", "home_map_music_default", "music_widget_size" -> main.post { applyScreenSettings() }
+            "car_theme", "auto_night_source", "theme_style", "rail_position", "rail_auto_hide", "car_style", "car_layout", "dark_bar", "ignore_driving", "home_map_music_default", "music_widget_size", "car_chrome", "assistant_stop" -> main.post { applyScreenSettings() }
             "wallpaper" -> main.post { ui.wallpaper = ""; applyScreenSettings() }
             "obd_enabled", "obd_device_address" -> {
                 if (settings.obdEnabled) obdManager.start(settings.obdDeviceAddress) else obdManager.stop()
@@ -400,6 +438,8 @@ class CarRuntime(
     }
 
     fun stop() {
+        stopped = true
+        phoneAssistant.disconnect()
         obdManager.stop()
         lightDetector.stop()
         running.remove(this)
@@ -439,9 +479,10 @@ class CarRuntime(
             }
             entries += CarAppEntry(id, app.packageName, app.label, app.icon, kind)
         }
+        val messagingOnly = AndroidAutoApps.messagingOnly(messaging)
         for (m in media.apps.value) {
-            // An app that has a car UI of its own is shown once, as that.
-            if (m.packageName in hidden || entries.any { it.packageName == m.packageName }) continue
+            // An app that has a car UI of its own is shown once, as that; a messaging app, as messaging.
+            if (m.packageName in hidden || m.packageName in messagingOnly || entries.any { it.packageName == m.packageName }) continue
             entries += CarAppEntry(mediaId(m.packageName), m.packageName, m.label, m.icon, CarAppKind.MEDIA)
         }
         // Built in, like Android Auto's: calls and the car-side settings (can be hidden if user prefers).
@@ -458,12 +499,13 @@ class CarRuntime(
             entries += CarAppEntry(PHONE_SCREEN_ID, context.packageName, context.getString(R.string.phone_section_title), builtinIcon(R.drawable.ic_phone_screen), CarAppKind.PHONE_SCREEN)
         }
         // Ordinary phone apps the user allowed onto the car screen (parked only; needs root/Shizuku).
-        if (settings.standaloneApps && AppLauncher.available(context)) {
+        if (settings.standaloneApps && Privileged.now(context).appLauncher) {
             for (pkg in settings.standaloneAppPackages) {
                 if (pkg in hidden) continue
                 val info = runCatching { context.packageManager.getApplicationInfo(pkg, 0) }.getOrNull() ?: continue
                 val label = context.packageManager.getApplicationLabel(info).toString()
-                val icon = runCatching { context.packageManager.getApplicationIcon(info).toBitmap(128, 128) }.getOrNull()
+                val icon = dynamicCalendarIcon(context, pkg, 128)
+                    ?: runCatching { context.packageManager.getApplicationIcon(info).toBitmap(128, 128) }.getOrNull()
                 entries += CarAppEntry(
                     standaloneId(pkg), pkg, label, icon, CarAppKind.STANDALONE,
                     navigation = pkg in CarAppInfo.KNOWN_NAVIGATION_PACKAGES,
@@ -485,19 +527,22 @@ class CarRuntime(
         entries.sortWith(compareBy<CarAppEntry>({ order[orderKey(it)] ?: Int.MAX_VALUE }, { it.label.lowercase() }))
         // Not an app, so outside the user's order: always last, like Android Auto's "Exit".
         if (exitToCar != null) {
-            entries += CarAppEntry(EXIT_ID, context.packageName, context.getString(R.string.dash_menu_exit_to_car),
+            entries += CarAppEntry(EXIT_ID, context.packageName, exitLabel ?: context.getString(R.string.dash_menu_exit_to_car),
                 builtinIcon(R.drawable.ic_car_exit), CarAppKind.EXIT)
         }
         ui.apps.clear()
         ui.apps.addAll(entries)
-        // Restore the last navigation and media apps, so the dashboard isn't empty. Not a navigation app that
-        // finished itself: its map card would stay blank instead of offering the picker.
         if (ui.activeNavAppId == null) {
             val nav = entries.filter { it.isNav && it.id !in finished }
             ui.activeNavAppId = (nav.firstOrNull { it.packageName == settings.lastNavApp } ?: nav.singleOrNull())?.id
         }
         if (ui.activeMediaAppId == null) {
-            ui.activeMediaAppId = entries.firstOrNull { it.kind == CarAppKind.MEDIA && it.packageName == settings.lastMediaApp }?.id
+            val mediaEntries = entries.filter { it.kind == CarAppKind.MEDIA }
+            val lastPicked = mediaEntries.firstOrNull { it.packageName == settings.lastMediaApp }
+            val fallback = if (lastPicked == null && settings.lastMediaApp == null && media.playback.value == null)
+                pickDefaultMediaApp(mediaEntries.map { it.packageName })?.let { pkg -> mediaEntries.firstOrNull { it.packageName == pkg } }
+            else null
+            ui.activeMediaAppId = (lastPicked ?: fallback)?.id
         }
     }
 
@@ -520,15 +565,27 @@ class CarRuntime(
     }
 
     var pendingNavigateUri: String? = null
+    val standaloneViews = mutableStateMapOf<String, String>()
+
+    fun noticeNoNavigation() =
+        notice(context.getString(R.string.notif_navigation_title), context.getString(R.string.notif_navigation_no_app_text))
+
+    fun noticeDestinationNotOpened() =
+        notice(context.getString(R.string.notif_navigation_title), context.getString(R.string.notif_navigation_not_opened_text))
+
+    private fun viewStandalone(entry: CarAppEntry, uri: String) {
+        pendingNavigateUri = uri
+        standaloneViews[entry.packageName] = uri
+        ui.activeNavAppId = entry.id
+        ui.screen = CarScreen.App(entry.id)
+    }
 
     /** Navigates to [place] in the car's navigation app (geo: query), or false without one. */
     fun navigateTo(place: String): Boolean {
         val nav = ui.app(ui.activeNavAppId) ?: ui.apps.firstOrNull { it.isNav } ?: return false
-        val uri = "geo:0,0?q=" + android.net.Uri.encode(place)
+        val uri = geoQueryUri(place)
         if (nav.kind == CarAppKind.STANDALONE) {
-            pendingNavigateUri = uri
-            ui.activeNavAppId = nav.id
-            ui.screen = CarScreen.App(nav.id)
+            viewStandalone(nav, uri)
             return true
         }
         val conn = connection(nav.id) ?: return false
@@ -622,7 +679,8 @@ class CarRuntime(
     }
 
     /** Pushes car GPS/compass to subscribed apps. Any thread. */
-    fun carSensorsChanged() = main.post { connections.values.forEach { it.carSensorsChanged() } }
+    fun carSensorsChanged(location: Boolean = true, compass: Boolean = true) =
+        main.post { connections.values.forEach { it.carSensorsChanged(location, compass) } }
 
     /** Night mode or screen size changed: tell running apps. */
     fun configurationChanged() {
@@ -635,15 +693,27 @@ class CarRuntime(
     /** Notice keys (LazyColumn keys): two notices in the same millisecond must not collide. */
     private var noticeSeq = 0L
 
+    fun opener(packageName: String): (() -> Unit)? {
+        val id = messageApp(ui.apps, packageName)?.id ?: return null
+        return { ui.app(id)?.let(actions::openApp) }
+    }
+
     /** Keeps a notification (a message) for the notification centre. */
-    fun remember(title: String, text: String, icon: Bitmap?, actions: List<Pair<String, () -> Unit>>) {
-        ui.history.add(0, CarNotice("h${++noticeSeq}", title, text, icon, actions))
-        while (ui.history.size > 30) ui.history.removeAt(ui.history.lastIndex)
+    fun remember(title: String, text: String, icon: Bitmap?, actions: List<Pair<String, () -> Unit>>, source: String? = null, open: (() -> Unit)? = null) {
+        ui.history.add(0, CarNotice("h${++noticeSeq}", title, text, icon, actions, message = source != null, source = source, open = open))
+        while (ui.history.size > HISTORY_MAX) ui.history.removeAt(ui.history.lastIndex)
         if ((ui.screen as? CarScreen.App)?.appId != NOTIFICATIONS_ID) ui.unseen++
     }
 
-    fun notice(title: String, text: String, icon: Bitmap? = null, durationMs: Long = 4_000, actions: List<Pair<String, () -> Unit>> = emptyList(), message: Boolean = false) {
-        val n = CarNotice("n${++noticeSeq}", title, text, icon, actions, message = message)
+    fun forget(source: String) {
+        val hadUnseen = ui.history.indexOfFirst { it.source == source }.let { it in 0 until ui.unseen }
+        if (hadUnseen && ui.unseen > 0) ui.unseen--
+        ui.history.removeAll { it.source == source }
+        ui.notices.removeAll { it.source == source }
+    }
+
+    fun notice(title: String, text: String, icon: Bitmap? = null, durationMs: Long = 4_000, actions: List<Pair<String, () -> Unit>> = emptyList(), message: Boolean = false, source: String? = null, open: (() -> Unit)? = null) {
+        val n = CarNotice("n${++noticeSeq}", title, text, icon, actions, message = message, source = source, open = open)
         ui.notices.add(n)
         main.postDelayed({ ui.notices.remove(n) }, durationMs)
     }
@@ -697,6 +767,10 @@ class CarRuntime(
      */
     fun assistant() {
         onAssistant?.invoke()
+        val stops = settings.assistantStopStyle != Settings.ASSISTANT_STOP_RED_RESTART
+        if (stops && ui.assistantStandalonePkg != null) { ui.assistantStandalonePkg = null; return }
+        if (stops && ui.assistantAppId != null) { stopAssistant(); return }
+        if (stops && phoneAssistant.running) { phoneAssistant.stop(); return }
         val pkg = assistantPackage()
         if (pkg == null) {
             notice(context.getString(R.string.notif_assistant_title), context.getString(R.string.notif_assistant_choose_text))
@@ -704,32 +778,84 @@ class CarRuntime(
         }
         val entry = ui.apps.firstOrNull { it.packageName == pkg && it.kind != CarAppKind.MEDIA && it.kind != CarAppKind.NAVIGATION }
         val conn = entry?.let { connection(it.id) }
+        if (stops && entry != null && conn != null && conn.listening && (ui.screen as? CarScreen.App)?.appId == entry.id) {
+            conn.stopMicrophone()
+            return
+        }
         if (entry != null && conn != null) {
-            // Like Android Auto's assistant: a bar over whatever is on screen, not the app full screen. Set before
-            // the intent goes out: the app may open the microphone before the bar is drawn (see openMicrophone).
             if ((ui.screen as? CarScreen.App)?.appId != entry.id) ui.assistantAppId = entry.id
             conn.connect(Intent(Intent.ACTION_VOICE_COMMAND).setComponent(conn.info.service))
             return
         }
+        if (settings.assistantOnCarScreen && !ui.drivingRestricted && Privileged.now(context).appLauncher) {
+            phoneAssistant.notOpened()
+            ui.assistantStandalonePkg = pkg
+            return
+        }
+        assistantOnPhone(pkg)
+    }
+
+    fun assistantStandaloneFailed(pkg: String) {
+        if (ui.assistantStandalonePkg != pkg) return
+        ui.assistantStandalonePkg = null
+        assistantOnPhone(pkg)
+    }
+
+    private fun assistantOnPhone(pkg: String) {
         val label = Assistants.label(context, pkg) ?: pkg
-        if (Assistants.startOnPhone(context, pkg)) {
-            notice(context.getString(R.string.notif_assistant_title), context.getString(R.string.notif_assistant_no_car_screen, label))
-        } else {
-            notice(context.getString(R.string.notif_assistant_title), context.getString(R.string.notif_assistant_cant_open, label))
+        phoneAssistant.start(pkg, label)
+        if (!Privileged.now(context).voiceSession) { assistantOpenedByAare(pkg, label); return }
+        scope.launch {
+            val shown = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { AppLauncher.showVoiceSession(context, pkg) }
+            if (!shown) assistantOpenedByAare(pkg, label)
         }
     }
+
+    private fun assistantOpenedByAare(pkg: String, label: String) {
+        val text = when (Assistants.phoneNotice(Assistants.startOnPhone(context, pkg), Assistants.startBlocked(context))) {
+            Assistants.PhoneNotice.OPENED -> return
+            Assistants.PhoneNotice.OPEN_AARE_ONCE -> R.string.notif_assistant_open_aare_once
+            Assistants.PhoneNotice.CANT_OPEN -> R.string.notif_assistant_cant_open
+        }
+        phoneAssistant.notOpened()
+        notice(context.getString(R.string.notif_assistant_title), context.getString(text, label))
+    }
+
+    val phoneAssistantRunning: Boolean get() = phoneAssistant.running
+
+    private val screenBacks = HashMap<String, () -> Boolean>()
+    @Volatile var screenInput: CarScreenInput? = null
+    interface CarScreenInput {
+        fun onKey(code: Int, down: Boolean, longPress: Boolean): Boolean
+        fun onRotary(delta: Int): Boolean
+    }
+    fun registerScreenBack(appId: String, handler: () -> Boolean) { screenBacks[appId] = handler }
+    fun unregisterScreenBack(appId: String, handler: () -> Boolean) { if (screenBacks[appId] === handler) screenBacks.remove(appId) }
+
+    fun stopAssistant() {
+        val conn = ui.assistantAppId?.let { connections[it] }
+        if (conn != null && conn.status == CarAppConnection.Status.READY) conn.back()
+        conn?.stopMicrophone()
+        ui.assistantAppId = null
+    }
+
+    fun voiceStarted() = Unit
+    fun voiceEnded() = Unit
+    fun voiceCancelled() = Unit
 
     /** Set by a screen with its own back stack (a conversation in a messaging app): true if it handled back. */
     var screenBack: (() -> Boolean)? = null
 
     /** Back key from the car. */
     fun back() {
-        if (ui.assistantAppId != null) { ui.assistantAppId = null; return }
+        if (ui.assistantStandalonePkg != null) { ui.assistantStandalonePkg = null; return }
+        if (ui.assistantAppId != null) { stopAssistant(); return }
+        if (phoneAssistant.running) { phoneAssistant.stop(); return }
         if (screenBack?.invoke() == true) return
         when (val s = ui.screen) {
             is CarScreen.App -> {
+                if (screenBacks[s.appId]?.invoke() == true) return
                 val conn = connections[s.appId]
-                // An app still connecting or that failed has no screen to go back in: leave it.
                 if (conn != null && conn.status == CarAppConnection.Status.READY) conn.back() else ui.screen = CarScreen.Dashboard
             }
             CarScreen.Launcher -> ui.screen = CarScreen.Dashboard
@@ -752,11 +878,11 @@ class CarRuntime(
                         when (app.kind) {
                             CarAppKind.MEDIA -> {
                                 val m = mediaApps.firstOrNull { it.packageName == app.packageName }
-                                if (m != null) media.Screen(m, ui.drivingRestricted, mod)
+                                if (m != null) media.Screen(m, ui.drivingRestricted, mod, onShowVideo = null)
                             }
                             CarAppKind.MESSAGING -> MessagingScreen(app, ui.drivingRestricted, this, mod)
                             CarAppKind.PHONE_SCREEN -> MirrorScreen(this, ui.drivingRestricted && !settings.allowMovingStandalone, mod)
-                            CarAppKind.STANDALONE -> StandaloneAppScreen(this, ui.drivingRestricted && !settings.allowMovingStandalone, app.packageName, app.navigation, mod)
+                            CarAppKind.STANDALONE -> StandaloneAppScreen(this, ui.drivingRestricted && !settings.allowMovingStandalone, app.packageName, mod, appId = app.id)
                             CarAppKind.BROWSER -> BrowserScreen(this, ui.drivingRestricted && !settings.allowMovingStandalone, settings.browserUrl, mod)
                             CarAppKind.CAR_DATA -> CarDataScreen(mod)
                             CarAppKind.PHONE -> PhoneScreen(this, mod, duskLayout = ui.shellLayout == Settings.LAYOUT_DUSK)
@@ -768,22 +894,34 @@ class CarRuntime(
                     navMap = { app, mod ->
                         when (app.kind) {
                             CarAppKind.STANDALONE -> StandaloneNavCard(app, mod) { actions.openApp(app) }
-                            // A hosted navigation app (Horizon Maps, Sygic…) has a single session per
-                            // host app, and the phone's preview thumbnails run in the same process as
-                            // the car: a thumbnail binding it took the session over, map surface and
-                            // all, and the car's dashboard card was left with the buttons and no map
-                            // (only opening the app on the car took it back). Thumbnails get a button.
-                            else -> if (showsLiveProjection) shownConnection(app.id)?.let { CarAppScreen(it, this, mod, compact = true) }
-                                else StandaloneNavCard(app, mod) { actions.openApp(app) }
+                            else -> if (showsLiveProjection) {
+                                val info = carApps[app.id]
+                                if (info != null && !AppQuirks.dashboardNavigationSupported(info.packageName, info.versionCode)) {
+                                    CarAppLauncherCard(info, mod) { actions.openApp(app) }
+                                } else {
+                                    shownConnection(app.id)?.let { CarAppScreen(it, this, mod, compact = true, onOpen = { actions.openApp(app) }) }
+                                }
+                            } else StandaloneNavCard(app, mod) { actions.openApp(app) }
                         }
                     },
                     overlay = { mod ->
-                        val entry = ui.app(ui.assistantAppId)
-                        val conn = entry?.let { shownConnection(it.id) }
-                        if (entry != null && conn != null) {
-                            AssistantBar(entry, conn, this, mod,
-                                onClose = { ui.assistantAppId = null },
-                                onExpand = { ui.assistantAppId = null; ui.screen = CarScreen.App(entry.id) })
+                        OverMap {
+                            val entry = ui.app(ui.assistantAppId)
+                            val conn = entry?.let { shownConnection(it.id) }
+                            val standalonePkg = ui.assistantStandalonePkg
+                            val onPhone = ui.phoneAssistant
+                            if (entry != null && conn != null) {
+                                AssistantBar(entry, conn, this, mod,
+                                    onClose = { ui.assistantAppId = null },
+                                    onStop = ::stopAssistant,
+                                    bigStop = ui.assistantStopStyle != Settings.ASSISTANT_STOP_VOICE_BUTTON,
+                                    onExpand = { ui.assistantAppId = null; ui.screen = CarScreen.App(entry.id) })
+                            } else if (standalonePkg != null) {
+                                StandaloneAssistantBar(standalonePkg, this, mod, onClose = { ui.assistantStandalonePkg = null })
+                            } else if (onPhone != null) {
+                                PhoneAssistantBar(onPhone, this, mod, onStop = phoneAssistant::stop,
+                                    bigStop = ui.assistantStopStyle != Settings.ASSISTANT_STOP_VOICE_BUTTON)
+                            }
                         }
                     },
                     modifier = modifier,

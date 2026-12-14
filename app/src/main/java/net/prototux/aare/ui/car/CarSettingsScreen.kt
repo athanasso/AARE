@@ -186,12 +186,12 @@ private fun LayoutChoice(layout: String, onChange: (String) -> Unit) {
 
 @Composable
 private fun ConnectionChoice(settings: Settings) {
-    var compat by remember { mutableStateOf(settings.wirelessCompatMode) }
+    var compat by remember { mutableStateOf(settings.wirelessCompatibility) }
     Choice(stringResource(R.string.setup_choice_wireless_compat), listOf(
-        Settings.WIRELESS_COMPAT_AUTO to stringResource(R.string.setup_choice_wireless_compat_auto),
-        Settings.WIRELESS_COMPAT_ON to stringResource(R.string.setup_choice_wireless_compat_on),
-        Settings.WIRELESS_COMPAT_OFF to stringResource(R.string.setup_choice_wireless_compat_off),
-    ), compat) { compat = it; settings.wirelessCompatMode = it }
+        net.prototux.aare.transport.wireless.HandshakeChoice.AUTO to stringResource(R.string.setup_choice_wireless_compat_auto),
+        net.prototux.aare.transport.wireless.HandshakeChoice.BUILT_IN to stringResource(R.string.setup_choice_wireless_compat_builtin),
+        net.prototux.aare.transport.wireless.HandshakeChoice.ADAPTER to stringResource(R.string.setup_choice_wireless_compat_adapter),
+    ), compat) { compat = it; settings.wirelessCompatibility = it }
 }
 
 /**
